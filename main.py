@@ -19,7 +19,7 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash").strip()
 GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite").strip()
 STRUIX_API_SECRET = os.getenv("STRUIX_API_SECRET", "").strip()
 
-app = FastAPI(title="STRUIX Plain-English Insights API (Render)", version="2.1.0")
+app = FastAPI(title="STRUIX Plain-English Insights API (Render)", version="2.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -33,10 +33,15 @@ PLAIN_ENGLISH_RULES = (
     "Explain what needs attention today in SUPER SIMPLE, everyday English.\n"
     "Strict writing rules:\n"
     "- Write at a 6th-grade reading level. Anyone on the kitchen or counter team must understand it in 2 seconds.\n"
-    "- NEVER use corporate or textbook jargon! BANNED words: 'replenishment', 'velocity', 'trajectory', 'optimize', "
-    "'optimization', 'mitigate', 'leverage', 'utilize', 'discrepancy', 'fluctuation', 'procurement', 'capitalize'.\n"
-    "- ALWAYS state the EXACT restock quantity and unit from DATA's `recommended_restock_qty` + `unit` whenever an item is low or out of stock "
-    "(example: 'Order 12 kg Steamed Jasmine Rice, 8 kg Potato Fries, and 10 L Brewed Iced Tea Mix to cover the next 7 days.').\n"
+    "- NEVER use corporate or textbook jargon! BANNED words: 'usage', 'predicted', 'forecasted', 'replenishment', 'velocity', 'trajectory', "
+    "'depletion', 'optimize', 'optimization', 'mitigate', 'leverage', 'utilize', 'discrepancy', 'fluctuation', 'procurement', 'capitalize', 'units'.\n"
+    "- ALWAYS use whole numbers for dish/order counts (e.g. '24 orders', NEVER '23.5 units').\n"
+    "- For EVERY low-stock or out-of-stock ingredient, ALWAYS include ALL THREE details from DATA: "
+    "(1) exact stock left (`current_stock` + `unit`), (2) exact amount to buy (`recommended_restock_qty` + `unit`), and (3) when it is needed (`needed_by`). "
+    "Example: 'Only 4 pcs left — buy at least 16 pcs before Wednesday to cover this week.'\n"
+    "- For EVERY waste alert, ALWAYS give a concrete kitchen action (e.g. '6 Blue Cheese burgers were thrown out — prep 2-3 fewer per shift and check storage times.').\n"
+    "- NEVER quote a % spike if `pct_change_vs_28d_avg` is null (small volume); use actual order counts instead (e.g. 'sold 17 this week vs 6 normal').\n"
+    "- NEVER use snake_case tags like 'waste_reduction' or 'save_labor'; always write clean human labels like 'Reduce Waste', 'Save Prep Time', 'Boost Sales'.\n"
     "- NEVER invent stock numbers, restock quantities, or product names not in DATA.\n"
     "- NEVER mention 'Gemini', 'AI', or 'model' in any title or label.\n"
 )
@@ -44,6 +49,29 @@ PLAIN_ENGLISH_RULES = (
 
 class RunInsightsRequest(BaseModel):
     company_id: str
+
+
+def _recipe_to_stock_divisor(recipe_unit: str, stock_unit: str, conv_factor=None) -> float:
+    """Returns divisor to convert recipe_unit -> stock_unit (e.g. g->kg = 1000, ml->L = 1000)."""
+    try:
+        cf = float(conv_factor) if conv_factor is not None else 0.0
+        if cf > 1.0:
+            return cf
+    except (TypeError, ValueError):
+        pass
+    ru = (recipe_unit or "").strip().lower()
+    su = (stock_unit or "").strip().lower()
+    if ru == su or not ru or not su:
+        return 1.0
+    if ru in ("g", "gm", "gms", "gram", "grams") and su in ("kg", "kgs", "kilogram", "kilograms"):
+        return 1000.0
+    if ru in ("ml", "milliliter", "milliliters", "millilitre", "millilitres") and su in ("l", "lt", "ltr", "liter", "liters", "litre", "litres"):
+        return 1000.0
+    if ru in ("mg",) and su in ("g", "gram", "grams"):
+        return 1000.0
+    if ru in ("mg",) and su in ("kg", "kilogram", "kilograms"):
+        return 1000000.0
+    return 1.0
 
 
 def _num(val, default=0.0) -> float:
@@ -86,12 +114,18 @@ def run_insights(
         return {"status": "no_branches", "company_id": body.company_id}
 
     branch_ids = [b["id"] for b in branches]
-    since_7d = (datetime.now(timezone.utc) - timedelta(days=7)).date().isoformat()
+    adv_branch_ids = {
+        str(b["id"])
+        for b in branches
+        if str(b.get("inventory_type") or "").strip().lower() == "advance"
+    }
+    now_utc = datetime.now(timezone.utc)
+    since_7d = (now_utc - timedelta(days=7)).date().isoformat()
+    since_28d = (now_utc - timedelta(days=28)).date().isoformat()
 
-    # 1) Fetch ingredients using actual schema columns (current_stock, low_stock_threshold, stock_unit)
     ingredients = (
         sb.table("ingredients")
-        .select("id, branch_id, name, current_stock, stock_unit, low_stock_threshold")
+        .select("id, branch_id, name, current_stock, stock_unit, recipe_unit, conversion_factor, low_stock_threshold")
         .in_("branch_id", branch_ids)
         .execute()
         .data
@@ -99,7 +133,7 @@ def run_insights(
     )
     products = (
         sb.table("products")
-        .select("id, branch_id, name, current_stock, price, product_type")
+        .select("id, branch_id, name, current_stock, low_stock_threshold, price, product_type")
         .in_("branch_id", branch_ids)
         .execute()
         .data
@@ -107,19 +141,18 @@ def run_insights(
     )
     prod_ids = [p["id"] for p in products if p.get("id")]
 
-    # 2) Fetch 7-day sales & recipes so we can compute EXACT ingredient restock quantities
     try:
-        recent_sales = (
+        sales_28d = (
             sb.table("ai_daily_product_sales")
             .select("branch_id, product_id, product_name, sale_date, units_sold")
             .in_("branch_id", branch_ids)
-            .gte("sale_date", since_7d)
+            .gte("sale_date", since_28d)
             .execute()
             .data
             or []
         )
     except Exception:
-        recent_sales = []
+        sales_28d = []
 
     recipes = []
     if prod_ids:
@@ -135,58 +168,107 @@ def run_insights(
         except Exception:
             recipes = []
 
-    # Sum 7-day units sold per product_id
-    units_7d_by_prod = defaultdict(float)
-    for s in recent_sales:
-        pid = s.get("product_id")
-        if pid:
-            units_7d_by_prod[pid] += _num(s.get("units_sold"))
+    recipe_pids = {str(r["product_id"]) for r in recipes if r.get("product_id")}
 
-    # Compute projected 7-day ingredient usage from recipes * product sales
+    # Aggregate 7-day and 28-day units per product
+    units_7d = defaultdict(float)
+    units_28d = defaultdict(float)
+    for s in sales_28d:
+        pid = str(s.get("product_id") or "")
+        if not pid:
+            continue
+        u = _num(s.get("units_sold"))
+        units_28d[pid] += u
+        if str(s.get("sale_date") or "") >= since_7d:
+            units_7d[pid] += u
+
+    # Product trends using 28-day weekly baseline (suppressing % spikes when baseline < 10/week)
+    # In Advance Inventory branches, ignore products.current_stock for ALL non-Commercialized products!
+    product_facts = []
+    for p in products:
+        pid = str(p.get("id") or "")
+        bid = str(p.get("branch_id") or "")
+        ptype = str(p.get("product_type") or "").strip().lower()
+        is_direct_stock = (bid not in adv_branch_ids) or (ptype in ("commercialized", "direct", "retail"))
+        cur_stk = _num(p.get("current_stock")) if (is_direct_stock and pid not in recipe_pids and p.get("current_stock") is not None) else None
+
+        l7 = round(units_7d.get(pid, 0.0), 1)
+        avg_wk_28 = round(units_28d.get(pid, 0.0) / 4.0, 1)
+        pct_vs_28d = round(((l7 - avg_wk_28) / avg_wk_28) * 100.0, 1) if avg_wk_28 >= 10.0 else None
+
+        if l7 > 0 or avg_wk_28 > 0 or (cur_stk is not None and cur_stk <= _num(p.get("low_stock_threshold"))):
+            product_facts.append({
+                "product": p.get("name"),
+                "current_stock": cur_stk,
+                "last7_units": l7,
+                "avg_weekly_28d_units": avg_wk_28,
+                "pct_change_vs_28d_avg": pct_vs_28d,
+            })
+
+    product_facts.sort(key=lambda x: -x["last7_units"])
+
+    # Exact 7-day ingredient usage from recipes * max(last7, avg_weekly_28d)
     usage_7d_by_ing = defaultdict(float)
     for r in recipes:
-        pid = r.get("product_id")
-        iid = r.get("ingredient_id")
+        pid = str(r.get("product_id") or "")
+        iid = str(r.get("ingredient_id") or "")
         qty_per_dish = _num(r.get("quantity"))
         if pid and iid and qty_per_dish > 0:
-            usage_7d_by_ing[iid] += units_7d_by_prod.get(pid, 0.0) * qty_per_dish
+            weekly_orders = max(units_7d.get(pid, 0.0), units_28d.get(pid, 0.0) / 4.0)
+            usage_7d_by_ing[iid] += weekly_orders * qty_per_dish
 
-    # Build exact restock estimate per ingredient
     ingredient_estimates = []
     for ing in ingredients:
-        iid = ing.get("id")
+        iid = str(ing.get("id") or "")
         cur = _num(ing.get("current_stock"))
         low_thr = _num(ing.get("low_stock_threshold"))
         unit = (ing.get("stock_unit") or "units").strip()
-        est_7d_need = usage_7d_by_ing.get(iid, 0.0)
+        recipe_u = (ing.get("recipe_unit") or unit).strip()
+        divisor = _recipe_to_stock_divisor(recipe_u, unit, ing.get("conversion_factor"))
+        est_7d_need = usage_7d_by_ing.get(iid, 0.0) / divisor
 
-        # Target 7-day stock = max(projected 7d usage + 25% buffer, 2 * low_stock_threshold)
         target_7d = max(est_7d_need * 1.25, low_thr * 2.0, low_thr + 1.0 if cur <= 0 else 0.0)
         restock_needed = max(0.0, target_7d - cur)
-        # Round nicely to whole number or 0.5
         restock_needed = math.ceil(restock_needed * 2.0) / 2.0 if restock_needed > 0 else 0.0
+
+        daily_need = est_7d_need / 7.0 if est_7d_need > 0 else 0.0
+        if cur <= 0:
+            days_left = 0.0
+            needed_by = "today (out of stock now)"
+        elif daily_need > 0:
+            days_left = round(cur / daily_need, 1)
+            runout_date = now_utc + timedelta(days=max(1, int(days_left)))
+            if days_left <= 1.0:
+                needed_by = "today or tomorrow morning"
+            elif days_left <= 6.0:
+                needed_by = f"before {runout_date.strftime('%A')} (~{max(1, round(days_left))} days left)"
+            else:
+                needed_by = "this week"
+        else:
+            days_left = None
+            needed_by = "before next busy shift"
 
         status = "out_of_stock" if cur <= 0 else ("low_stock" if (low_thr > 0 and cur <= low_thr) else "ok")
         if status != "ok" or restock_needed > 0:
             ingredient_estimates.append({
-                "name": ing.get("name"),
+                "ingredient": ing.get("name"),
                 "status": status,
-                "current_stock": cur,
-                "low_stock_threshold": low_thr,
+                "current_stock": int(cur) if float(cur).is_integer() else round(cur, 1),
+                "low_stock_threshold": int(low_thr) if float(low_thr).is_integer() else round(low_thr, 1),
                 "unit": unit,
-                "projected_7d_usage": round(est_7d_need, 1),
+                "expected_7d_need": round(est_7d_need, 1),
+                "days_left": days_left,
+                "needed_by": needed_by,
                 "recommended_restock_qty": int(restock_needed) if restock_needed.is_integer() else restock_needed,
             })
 
-    # Sort out_of_stock first, then highest recommended_restock_qty
     ingredient_estimates.sort(key=lambda x: (0 if x["status"] == "out_of_stock" else 1, -x["recommended_restock_qty"]))
 
     payload = {
-        "as_of": datetime.now(timezone.utc).date().isoformat(),
+        "as_of": now_utc.date().isoformat(),
         "branches": [b.get("branch_name") for b in branches],
         "ingredient_restock_estimates": ingredient_estimates[:15],
-        "total_products": len(products),
-        "recent_7d_sales_sample": recent_sales[:40],
+        "product_trends": product_facts[:18],
     }
 
     prompt = (
@@ -194,7 +276,7 @@ def run_insights(
         + "\nReturn a valid JSON object with:\n"
         + "1. 'status': 'action_needed' | 'opportunity' | 'stable' | 'no_significant_changes'\n"
         + "2. 'headline': 1 short, plain-English sentence (<=22 words)\n"
-        + "3. 'strategic_ideas': 0-3 simple, practical ideas ({'title', 'idea', 'impact_tag'})\n"
+        + "3. 'strategic_ideas': 0-3 simple, practical ideas ({'title', 'idea', 'impact_tag'} — clean human tags, NO snake_case)\n"
         + "4. 'recommendations': 0-5 clear actions including exact recommended_restock_qty + unit ({'product', 'category', 'summary', 'suggested_action', 'severity'})\n\n"
         + "DATA:\n"
         + json.dumps(payload, default=str)
@@ -224,7 +306,7 @@ def run_insights(
         "strategic_ideas": ai.get("strategic_ideas", []),
         "recommendations": ai.get("recommendations", []),
         "model_used": used_model,
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": now_utc.isoformat(),
     }
     try:
         sb.table("ai_business_insights").upsert(record, on_conflict="company_id").execute()
