@@ -299,18 +299,131 @@ def run_insights(
         )
     ai = json.loads(resp.text)
 
-    record = {
-        "company_id": body.company_id,
-        "status": ai.get("status", "action_needed"),
-        "headline": str(ai.get("headline", "")).strip(),
-        "strategic_ideas": ai.get("strategic_ideas", []),
-        "recommendations": ai.get("recommendations", []),
+    pht_now = now_utc + timedelta(hours=8)
+    as_of_date = pht_now.date().isoformat()
+
+    status = str(ai.get("status", "action_needed") or "action_needed").strip().lower()
+    headline = str(ai.get("headline", "") or "").strip()
+    ideas = ai.get("strategic_ideas") if isinstance(ai.get("strategic_ideas"), list) else []
+    recs = ai.get("recommendations") if isinstance(ai.get("recommendations"), list) else []
+
+    # Build Flutter's exact `ui_plan.blocks` schema (`hero_brief`, `alert_list`, `idea_list`)
+    out_cnt = sum(1 for x in ingredient_estimates if x.get("status") == "out_of_stock")
+    low_cnt = sum(1 for x in ingredient_estimates if x.get("status") == "low_stock")
+    top_prod = product_facts[0] if product_facts else None
+    total_last7 = sum(x.get("last7_units", 0) for x in product_facts)
+
+    hero_metrics = []
+    if top_prod and top_prod.get("product"):
+        hero_metrics.append({
+            "label": "Top Seller (7d)",
+            "value": f"{top_prod['product']} ({int(round(top_prod.get('last7_units', 0)))} orders)",
+            "tone": "accent",
+        })
+    if total_last7 > 0:
+        hero_metrics.append({
+            "label": "Past 7 Days Volume",
+            "value": f"{int(round(total_last7))} orders",
+            "tone": "neutral",
+        })
+    hero_metrics.append({
+        "label": "Stock Alerts",
+        "value": f"{out_cnt} out · {low_cnt} low" if (out_cnt + low_cnt) > 0 else "All healthy",
+        "tone": "danger" if out_cnt > 0 else ("warning" if low_cnt > 0 else "success"),
+    })
+
+    alert_items = []
+    for rec in recs[:5]:
+        if not isinstance(rec, dict):
+            continue
+        sev = str(rec.get("severity") or "").strip().lower()
+        tone = "danger" if sev in ("high", "critical", "urgent") else ("warning" if sev in ("medium", "moderate") else "accent")
+        cat = str(rec.get("category") or "Action").strip()
+        prod = str(rec.get("product") or cat).strip()
+        summary = str(rec.get("summary") or "").strip()
+        action = str(rec.get("suggested_action") or "").strip()
+        detail = f"{summary} {action}".strip() if summary and action and action not in summary else (action or summary)
+        alert_items.append({
+            "title": prod,
+            "detail": detail,
+            "tone": tone,
+            "badge": "Restock" if "stock" in (cat + " " + detail).lower() else "Review",
+            "tag": cat,
+        })
+
+    idea_items = []
+    for idea in ideas[:3]:
+        if not isinstance(idea, dict):
+            continue
+        idea_items.append({
+            "title": str(idea.get("title") or "Business Idea").strip(),
+            "body": str(idea.get("idea") or idea.get("body") or "").strip(),
+            "tag": str(idea.get("impact_tag") or idea.get("tag") or "").strip(),
+        })
+
+    blocks = [
+        {
+            "type": "hero_brief",
+            "eyebrow": "DAILY BUSINESS BRIEF",
+            "headline": headline,
+            "metrics": hero_metrics,
+        }
+    ]
+    if alert_items:
+        blocks.append({
+            "type": "alert_list",
+            "title": "What Needs Attention",
+            "items": alert_items,
+        })
+    if idea_items:
+        blocks.append({
+            "type": "idea_list",
+            "title": "Recommended Ideas",
+            "items": idea_items,
+        })
+
+    report_payload = {
+        "headline": headline,
+        "status": status,
+        "strategic_ideas": ideas,
+        "recommendations": recs,
         "model_used": used_model,
+        "ui_plan": {"blocks": blocks},
+    }
+
+    analysis_row = {
+        "company_id": body.company_id,
+        "as_of_date": as_of_date,
+        "source": "gemini",
+        "status": status,
+        "headline": headline,
+        "report": report_payload,
         "generated_at": now_utc.isoformat(),
     }
-    try:
-        sb.table("ai_business_insights").upsert(record, on_conflict="company_id").execute()
-    except Exception:
-        pass
 
-    return record
+    saved_table = None
+    save_error = None
+    try:
+        sb.table("ai_analysis_reports").upsert(
+            analysis_row,
+            on_conflict="company_id,as_of_date",
+        ).execute()
+        saved_table = "ai_analysis_reports"
+    except Exception as exc:
+        try:
+            sb.table("ai_analysis_reports").insert(analysis_row).execute()
+            saved_table = "ai_analysis_reports"
+        except Exception as exc2:
+            save_error = f"{exc} | insert fallback: {exc2}"
+            print(f"[STRUIX AI] Failed saving to ai_analysis_reports: {save_error}")
+
+    return {
+        "company_id": body.company_id,
+        "as_of_date": as_of_date,
+        "status": status,
+        "headline": headline,
+        "model_used": used_model,
+        "saved_table": saved_table,
+        "save_error": save_error,
+        "generated_at": now_utc.isoformat(),
+    }
