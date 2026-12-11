@@ -363,7 +363,6 @@ def _generate_and_save_forecasts(
 
             forecast_rows.append(
                 {
-                    "company_id": company_id,
                     "branch_id": bid,
                     "product_id": pid,
                     "forecast_date": fdate.isoformat(),
@@ -404,7 +403,6 @@ def _generate_and_save_forecasts(
             try:
                 minimal_rows = [
                     {
-                        "company_id": r["company_id"],
                         "branch_id": r["branch_id"],
                         "product_id": r["product_id"],
                         "forecast_date": r["forecast_date"],
@@ -413,11 +411,11 @@ def _generate_and_save_forecasts(
                     }
                     for r in forecast_rows
                 ]
+                sb.table("ai_forecasts").delete().in_("branch_id", branch_ids).gte(
+                    "forecast_date", today_iso
+                ).lte("forecast_date", end_7d_iso).execute()
                 for chunk in _batched(minimal_rows, 400):
-                    sb.table("ai_forecasts").upsert(
-                        chunk,
-                        on_conflict="branch_id,product_id,forecast_date",
-                    ).execute()
+                    sb.table("ai_forecasts").insert(chunk).execute()
                 saved_count = len(minimal_rows)
             except Exception as exc3:
                 forecast_error = f"{exc} | delete+insert: {exc2} | minimal: {exc3}"
