@@ -259,48 +259,23 @@ def _sync_daily_product_sales(
     except Exception as exc:
         print(f"[STRUIX AI] Live transactions read warning: {exc}")
 
-    # 3. Merge live transaction totals into ai_daily_product_sales rows to upsert
-    rows_to_upsert: list[dict] = []
+    # 3. Merge live transaction totals into in-memory 28d sales (ai_daily_product_sales is a read-only GROUP BY view)
     for key, qty in live_totals.items():
         bid, pid, sdate = key
-        row = {
+        existing_map[key] = {
             "branch_id": bid,
             "product_id": pid,
             "sale_date": sdate,
             "units_sold": round(qty, 2),
         }
-        existing_map[key] = row
-        rows_to_upsert.append(row)
 
-    synced_count = 0
-    sync_error = None
-    if rows_to_upsert:
-        try:
-            for chunk in _batched(rows_to_upsert, 400):
-                sb.table("ai_daily_product_sales").upsert(
-                    chunk,
-                    on_conflict="branch_id,product_id,sale_date",
-                ).execute()
-            synced_count = len(rows_to_upsert)
-        except Exception as exc:
-            # Fallback if unique constraint name differs: replace the touched date window
-            try:
-                touched_dates = sorted({r["sale_date"] for r in rows_to_upsert})
-                sb.table("ai_daily_product_sales").delete().in_("branch_id", branch_ids).gte(
-                    "sale_date", touched_dates[0]
-                ).lte("sale_date", touched_dates[-1]).execute()
-                for chunk in _batched(rows_to_upsert, 400):
-                    sb.table("ai_daily_product_sales").insert(chunk).execute()
-                synced_count = len(rows_to_upsert)
-            except Exception as exc2:
-                sync_error = f"{exc} | fallback: {exc2}"
-                print(f"[STRUIX AI] Failed syncing ai_daily_product_sales: {sync_error}")
-
-    return list(existing_map.values()), synced_count, sync_error
+    merged_rows = list(existing_map.values())
+    return merged_rows, len(merged_rows), None
 
 
 def _generate_and_save_forecasts(
     sb,
+    company_id: str,
     branch_ids: list[str],
     products: list[dict],
     sales_28d: list[dict],
@@ -388,6 +363,7 @@ def _generate_and_save_forecasts(
 
             forecast_rows.append(
                 {
+                    "company_id": company_id,
                     "branch_id": bid,
                     "product_id": pid,
                     "forecast_date": fdate.isoformat(),
@@ -428,6 +404,7 @@ def _generate_and_save_forecasts(
             try:
                 minimal_rows = [
                     {
+                        "company_id": r["company_id"],
                         "branch_id": r["branch_id"],
                         "product_id": r["product_id"],
                         "forecast_date": r["forecast_date"],
@@ -595,6 +572,7 @@ def _run_company_insights(sb, company_id: str) -> dict:
     # Step 2: Generate & persist next-7-day demand forecasts -> ai_forecasts
     forecast_rows_saved, total_next7_orders, forecast_error = _generate_and_save_forecasts(
         sb=sb,
+        company_id=company_id,
         branch_ids=branch_ids,
         products=products,
         sales_28d=sales_28d,
