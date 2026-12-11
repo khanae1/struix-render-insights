@@ -33,7 +33,7 @@ PHT_TZ = timezone(timedelta(hours=8))
 CANCELLED_STATUSES = {"cancelled", "canceled", "void", "voided", "refunded"}
 MAX_HISTORY_DAYS = 730
 
-app = FastAPI(title="STRUIX Plain-English Insights API (Render)", version="3.3.0")
+app = FastAPI(title="STRUIX Plain-English Insights API (Render)", version="3.4.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -176,7 +176,7 @@ def _load_sales_and_hours(
     sb,
     branch_ids: list[str],
     pht_today: date,
-) -> tuple[list[dict], list[dict], dict[str, Any], int]:
+) -> tuple[list[dict], list[dict], dict[str, Any], int, dict[str, set[str]]]:
     """
     Loads historical daily product sales (capped at MAX_HISTORY_DAYS) merged with
     live completed `transactions` + `transaction_items`, plus hourly/daypart order peaks.
@@ -225,6 +225,7 @@ def _load_sales_and_hours(
     hour_counts: dict[int, int] = defaultdict(int)
     daypart_counts: dict[str, int] = defaultdict(int)
     tx_meta: dict[str, tuple[str, str]] = {}
+    tx_products: dict[str, set[str]] = defaultdict(set)
 
     min_utc_iso = datetime(min_date.year, min_date.month, min_date.day, tzinfo=timezone.utc).isoformat()
     try:
@@ -283,6 +284,7 @@ def _load_sales_and_hours(
                 if qty <= 0:
                     continue
                 live_totals[(meta[0], pid, meta[1])] += qty
+                tx_products[tid].add(pid)
     except Exception as exc:
         print(f"[STRUIX AI] Live transactions read warning: {exc}")
 
@@ -310,7 +312,133 @@ def _load_sales_and_hours(
             },
         }
 
-    return history_rows, sales_28d, peak_info, len(history_rows)
+    return history_rows, sales_28d, peak_info, len(history_rows), tx_products
+
+
+def _compute_basket_pairings(
+    tx_products: dict[str, set[str]],
+    prod_name_by_id: dict[str, str],
+    max_pairs: int = 4,
+) -> list[dict[str, Any]]:
+    """Find frequently co-ordered menu item pairs from receipts (ratio-only, no lifetime counts)."""
+    multi_baskets: list[list[str]] = []
+    for pids in (tx_products or {}).values():
+        valid = sorted(p for p in pids if p in prod_name_by_id)
+        if 2 <= len(valid) <= 20:
+            multi_baskets.append(valid)
+    total_multi = len(multi_baskets)
+    if total_multi < 5:
+        return []
+
+    item_tx: dict[str, int] = defaultdict(int)
+    pair_tx: dict[tuple[str, str], int] = defaultdict(int)
+    for basket in multi_baskets:
+        for p in basket:
+            item_tx[p] += 1
+        blen = len(basket)
+        for i in range(blen):
+            for j in range(i + 1, blen):
+                pair_tx[(basket[i], basket[j])] += 1
+
+    min_pair = max(3, round(total_multi * 0.03))
+    candidates: list[tuple[float, int, int, dict[str, Any]]] = []
+    for (a, b), pcnt in pair_tx.items():
+        if pcnt < min_pair:
+            continue
+        cnt_a = item_tx[a]
+        cnt_b = item_tx[b]
+        if cnt_a <= 0 or cnt_b <= 0:
+            continue
+        conf_a = pcnt / cnt_a
+        conf_b = pcnt / cnt_b
+        if conf_a >= conf_b:
+            anchor_id, paired_id, conf = a, b, conf_a
+        else:
+            anchor_id, paired_id, conf = b, a, conf_b
+        co_pct = int(round(conf * 100.0))
+        if co_pct < 18 or co_pct > 100:
+            continue
+        expected_rate = (cnt_a / total_multi) * (cnt_b / total_multi)
+        lift = (pcnt / total_multi) / expected_rate if expected_rate > 0 else 1.0
+        if total_multi >= 20 and lift < 1.0:
+            continue
+        name_a = prod_name_by_id[anchor_id]
+        name_b = prod_name_by_id[paired_id]
+        candidates.append(
+            (
+                round(lift, 2),
+                co_pct,
+                pcnt,
+                {
+                    "anchor_item": name_a,
+                    "paired_item": name_b,
+                    "co_order_pct": co_pct,
+                    "summary": f"{co_pct}% of {name_a} orders also include {name_b}",
+                },
+            )
+        )
+    candidates.sort(key=lambda row: (-row[0], -row[1], -row[2]))
+    return [row[3] for row in candidates[:max_pairs]]
+
+
+def _compute_menu_momentum(
+    products: list[dict],
+    units_7d: dict[str, float],
+    units_28d: dict[str, float],
+    fc_next7_by_pid: dict[str, float],
+    max_per_side: int = 3,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Identify menu items genuinely gaining momentum or cooling off vs. their 28-day weekly pace."""
+    rising: list[dict[str, Any]] = []
+    cooling: list[dict[str, Any]] = []
+    for p in products:
+        if p.get("is_deleted") is True:
+            continue
+        pid = str(p.get("id") or "")
+        if not pid:
+            continue
+        u28 = float(units_28d.get(pid, 0.0))
+        if u28 < 4.0:
+            continue
+        avg_wk = u28 / 4.0
+        l7 = float(units_7d.get(pid, 0.0))
+        exp7 = float(fc_next7_by_pid[pid]) if pid in fc_next7_by_pid else None
+        name = str(p.get("name") or "Menu Item").strip()
+        if not name:
+            continue
+
+        # Check rising momentum (past 7d or expected next 7d >= +30% and +2 units over 28d weekly avg)
+        ref_up = max(l7, exp7) if exp7 is not None else l7
+        pct_up = int(round(((ref_up - avg_wk) / avg_wk) * 100.0)) if avg_wk > 0 else 0
+        if pct_up >= 30 and (ref_up - avg_wk) >= 2.0:
+            rising.append(
+                {
+                    "product": name,
+                    "past_7d": int(round(l7)),
+                    "weekly_avg_28d": round(avg_wk, 1),
+                    "expected_next_7d": int(round(exp7)) if exp7 is not None else None,
+                    "pct_change": pct_up,
+                    "basis": "upcoming_forecast" if (exp7 is not None and exp7 >= l7) else "past_7d",
+                }
+            )
+            continue
+
+        # Check cooling momentum (zero sales in past 7d or >= -35% and -2 units below 28d weekly avg)
+        pct_down = int(round(((l7 - avg_wk) / avg_wk) * 100.0)) if avg_wk > 0 else 0
+        if l7 <= 0.0 or (pct_down <= -35 and (avg_wk - l7) >= 2.0):
+            cooling.append(
+                {
+                    "product": name,
+                    "past_7d": int(round(l7)),
+                    "weekly_avg_28d": round(avg_wk, 1),
+                    "pct_change": pct_down,
+                    "status": "no_sales_past_7d" if l7 <= 0.0 else "cooling_off",
+                }
+            )
+
+    rising.sort(key=lambda x: (-x["pct_change"], -(x["expected_next_7d"] or x["past_7d"])))
+    cooling.sort(key=lambda x: (0 if x["status"] == "no_sales_past_7d" else 1, -x["weekly_avg_28d"], x["pct_change"]))
+    return rising[:max_per_side], cooling[:max_per_side]
 
 
 def _read_saved_chronos_forecasts(
@@ -717,7 +845,7 @@ def _build_fallback_ai_brief(
 
 ALLOWED_TONES = {"neutral", "accent", "success", "warning", "danger", "info"}
 ALLOWED_CALLOUT_ICONS = {"stock", "rush", "trend", "check", "idea"}
-ALLOWED_SPLIT_TYPES = {"alert_list", "idea_list", "callout_banner"}
+ALLOWED_SPLIT_TYPES: set[str] = set()
 SAMPLE_SIZE_LEAK_RE = re.compile(
     r"(based on\s+[\d,]+\s+(past|completed|total|historical)?\s*orders?|"
     r"[\d,]+\s+(past|completed|historical)\s+orders?|"
@@ -976,7 +1104,11 @@ def _validate_single_block(
             "icon": icon,
         }
 
-    if btype == "kpi_strip":
+    if btype in ("kpi_strip", "product_spotlight", "shift_focus"):
+        # Stat tiles, expected top sellers, and meal-period peak hours live on Overview.
+        return None
+
+    if btype == "insight_list":
         raw_items = raw.get("items")
         if not isinstance(raw_items, list):
             return None
@@ -984,27 +1116,29 @@ def _validate_single_block(
         for it in raw_items[:4]:
             if not isinstance(it, dict):
                 continue
-            lbl = _clean_text(it.get("label"), 48)
-            val = _format_large_counts(_clean_text(it.get("value"), 48))
-            if not lbl or not val or _is_weather_label(lbl):
+            title = _clean_text(it.get("title"), 80)
+            detail = _format_large_counts(_clean_text(it.get("detail") or it.get("body") or it.get("summary"), 240))
+            if not title or not detail or _has_internal_leak(title) or _has_internal_leak(detail) or _is_weather_label(title):
                 continue
-            detail = _format_large_counts(_clean_text(it.get("detail"), 80))
-            if _has_internal_leak(detail):
-                detail = ""
-            entry = {
-                "label": lbl,
-                "value": val,
-                "tone": _clean_tone(it.get("tone"), "neutral"),
-            }
-            if detail:
-                entry["detail"] = detail
-            items.append(entry)
-        if len(items) < 2:
+            tag = _clean_human_tag(it.get("tag") or it.get("category"), "Signal")
+            items.append(
+                {
+                    "title": title,
+                    "detail": detail,
+                    "tag": tag,
+                    "tone": _clean_tone(it.get("tone"), "accent"),
+                }
+            )
+        if not items:
             return None
-        out = {"type": "kpi_strip", "items": items}
-        title = _clean_text(raw.get("title"), 64)
-        if title:
-            out["title"] = title
+        out = {
+            "type": "insight_list",
+            "title": _clean_text(raw.get("title"), 64) or "Worth Watching",
+            "items": items,
+        }
+        subtitle = _clean_text(raw.get("subtitle"), 140)
+        if subtitle and not _has_internal_leak(subtitle):
+            out["subtitle"] = subtitle
         return out
 
     if btype == "alert_list":
@@ -1099,80 +1233,6 @@ def _validate_single_block(
         }
         if clean_sub:
             out["subtitle"] = clean_sub
-        return out
-
-    if btype == "product_spotlight":
-        raw_items = raw.get("items")
-        if not isinstance(raw_items, list):
-            return None
-        items = []
-        used_names: set[str] = set()
-        for it in raw_items[:4]:
-            if not isinstance(it, dict):
-                continue
-            pname_raw = _clean_text(it.get("product") or it.get("name"), 80)
-            key = pname_raw.lower()
-            fact = prod_by_lower.get(key)
-            if not fact or key in used_names:
-                continue
-            used_names.add(key)
-            entry: dict[str, Any] = {
-                "product": str(fact.get("product") or pname_raw),
-                "note": _clean_text(it.get("note") or it.get("reason"), 160),
-                "tag": _clean_human_tag(it.get("tag"), "Spotlight"),
-                "last_7d": int(round(_num(fact.get("last7_units")))),
-            }
-            if fact.get("expected_tomorrow_orders") is not None:
-                entry["expected_tomorrow"] = int(round(_num(fact.get("expected_tomorrow_orders"))))
-            if fact.get("tomorrow_short_day"):
-                entry["tomorrow_label"] = str(fact["tomorrow_short_day"])
-            if fact.get("peak_day_short") and fact.get("peak_day_orders"):
-                entry["peak_day_label"] = str(fact["peak_day_short"])
-                entry["peak_day_orders"] = int(round(_num(fact["peak_day_orders"])))
-            if fact.get("expected_next_7d_orders") is not None:
-                entry["expected_7d"] = int(round(_num(fact.get("expected_next_7d_orders"))))
-            if fact.get("current_stock") is not None:
-                cur_s = _num(fact.get("current_stock"))
-                entry["current_stock"] = int(cur_s) if float(cur_s).is_integer() else round(cur_s, 1)
-            items.append(entry)
-        if not items:
-            return None
-        out = {
-            "type": "product_spotlight",
-            "title": _clean_text(raw.get("title"), 64) or "Menu Spotlight",
-            "items": items,
-        }
-        subtitle = _clean_text(raw.get("subtitle"), 140)
-        if subtitle:
-            out["subtitle"] = subtitle
-        return out
-
-    if btype == "shift_focus":
-        if not peak_hours or not isinstance(peak_hours.get("daypart_share_pct"), dict) or not peak_hours["daypart_share_pct"]:
-            return None
-        seen_singletons.add("shift_focus")
-        clean_peak = {
-            "busiest_hours": [
-                re.sub(r"\s*\([^)]*\)", "", str(h)).strip()
-                for h in (peak_hours.get("busiest_hours") or [])
-                if str(h).strip()
-            ][:3],
-            "daypart_share_pct": peak_hours["daypart_share_pct"],
-        }
-        out = {
-            "type": "shift_focus",
-            "title": _clean_text(raw.get("title"), 64) or "Rush Hour Staffing",
-            "peak_order_hours": clean_peak,
-        }
-        subtitle = _clean_text(raw.get("subtitle"), 140)
-        if not subtitle or _has_internal_leak(subtitle):
-            subtitle = "Typical order share by meal period"
-        note = _clean_text(raw.get("note"), 200)
-        if _has_internal_leak(note):
-            note = ""
-        out["subtitle"] = subtitle
-        if note:
-            out["note"] = note
         return out
 
     return None
@@ -1466,7 +1526,7 @@ def _validate_and_hydrate_ui_plan(
             wp_blocks = [b for b in validated if b.get("type") == "weather_patterns"]
             core_blocks = [b for b in validated if b.get("type") != "weather_patterns"]
             ordered = core_blocks + wp_blocks
-            return ordered[:6], "gemini", rationale
+            return ordered[:5], "gemini", rationale
 
     fallback_blocks = _build_fallback_ui_plan(
         status=status,
@@ -1560,7 +1620,7 @@ def _run_company_insights(sb, company_id: str) -> dict:
     prod_name_by_id = {str(p["id"]): str(p.get("name") or "Menu Item") for p in products if p.get("id")}
 
     # Step 1: Load historical POS sales + hourly/daypart peaks
-    history_sales, sales_28d, peak_hours, sales_rows_read = _load_sales_and_hours(
+    history_sales, sales_28d, peak_hours, sales_rows_read, tx_products = _load_sales_and_hours(
         sb=sb,
         branch_ids=branch_ids,
         pht_today=pht_today,
@@ -1748,10 +1808,7 @@ def _run_company_insights(sb, company_id: str) -> dict:
         if p.get("is_deleted") is True:
             continue
         pid = str(p.get("id") or "")
-        bid = str(p.get("branch_id") or "")
-        ptype = str(p.get("product_type") or "").strip().lower()
-        is_direct_stock = (bid not in adv_branch_ids) or (ptype in ("commercialized", "direct", "retail"))
-        if not is_direct_stock or pid in recipe_pids or p.get("current_stock") is None:
+        if pid in recipe_pids or p.get("current_stock") is None:
             continue
         cur_s = _num(p.get("current_stock"))
         thr_s = _num(p.get("low_stock_threshold"))
@@ -1782,19 +1839,33 @@ def _run_company_insights(sb, company_id: str) -> dict:
             f"{uw.get('hot_days_next_7d', 0)} hot days (33°C+) in live forecast"
         )
 
+    rising_items, cooling_items = _compute_menu_momentum(
+        products=products,
+        units_7d=units_7d,
+        units_28d=units_28d,
+        fc_next7_by_pid=fc_next7_by_pid,
+        max_per_side=3,
+    )
+    basket_pairings = _compute_basket_pairings(
+        tx_products=tx_products,
+        prod_name_by_id=prod_name_by_id,
+        max_pairs=4,
+    )
+
     payload: dict[str, Any] = {
         "as_of": as_of_date,
         "branches": [b.get("branch_name") for b in branches],
         "tomorrow_brief": tomorrow_brief,
         "standout_upcoming_days": standout_upcoming_days,
-        "daily_overview": daily_overview,
         "reference_next_7d_total": int(round(total_next7_orders)),
         "out_of_stock_count": out_stock_count,
         "low_stock_count": low_stock_count,
-        "ingredient_restock_estimates": ingredient_estimates[:15],
+        "ingredient_restock_estimates": ingredient_estimates[:12],
         "low_stock_products": low_stock_products[:10],
-        "product_trends": product_facts[:18],
-        "peak_order_hours": peak_hours,
+        "rising_items": rising_items,
+        "cooling_items": cooling_items,
+        "basket_pairings": basket_pairings,
+        "top_menu_items": product_facts[:8],
     }
     if bg_weather_parts:
         payload["background_weather_note"] = " | ".join(bg_weather_parts)
@@ -1804,35 +1875,34 @@ def _run_company_insights(sb, company_id: str) -> dict:
 
     prompt = (
         PLAIN_ENGLISH_RULES
-        + "\nYou are designing the store owner's daily 'AI Insight' prep brief using the safe UI component catalog below. "
-        + "Because insights refresh once a day, frame this brief around TOMORROW (`tomorrow_brief`) — or if `tomorrow_brief.is_notable` is false (a calm/routine shift), "
-        + "briefly mention tomorrow's lighter pace and spotlight the most important day(s) in `standout_upcoming_days` (such as the busiest upcoming day, a demand jump, a payday, or a holiday). "
-        + "Do NOT write a repetitive 'whole next 7 days' recap — Overview already shows the full week.\n"
-        + "Layout rules:\n"
-        + "- ALWAYS include `alert_list` right near the top if `ingredient_restock_estimates` or `low_stock_products` is non-empty.\n"
-        + "- Include a clean `kpi_strip` (3-4 tiles) comparing tomorrow (`tomorrow_brief`), standout upcoming day(s) (`standout_upcoming_days`, e.g. busiest day or payday), and peak rush hours (NEVER weather/rain counts, NEVER sample sizes).\n"
-        + "- Include `product_spotlight` with EXACTLY 3 top dishes to prep (so the desktop row stays visually balanced) — write a short practical kitchen/counter prep tip in `note` without repeating order counts.\n"
-        + "- Include `idea_list` with 3 concrete, menu-backed ideas tailored to tomorrow and the standout upcoming day(s) — and copy those EXACT SAME 3 ideas into `strategic_ideas` so counts match 1-for-1.\n"
-        + "- Include `shift_focus` as a full-width section (never describe sample sizes or 'based on X past orders').\n"
-        + "- Only include `weather_patterns` at the bottom if it truly adds practical prep value; skip it most days to keep the brief focused.\n"
-        + "- Aim for 4 to 5 crisp, full-width top-level blocks with no duplicate facts.\n\n"
-        + "UI COMPONENT CATALOG (use exact `type` names):\n"
-        + "- hero_brief: {type, eyebrow (2-4 words, e.g. 'Prep for Saturday', 'Restock Priority', 'Payday Ahead'), headline (<=22 words focusing on tomorrow and/or the standout upcoming day — use EXACT numbers from DATA), subtext (1 crisp action-oriented sentence), tone: success|warning|danger|accent} [always first]\n"
-        + "- alert_list: {type, title, subtitle?, items: [1-5 items of {title, detail, badge: 'Restock'|'Prep'|'Review', tag, tone: danger|warning|accent}]} [include exact stock left, restock qty+unit, and needed_by]\n"
-        + "- kpi_strip: {type, title?, items: [3-4 tiles of {label, value, detail?, tone: neutral|accent|success|warning|danger}]} [tomorrow, busiest upcoming day, payday/holiday if any, stock alerts, or peak rush — NEVER weather/temp or sample counts]\n"
-        + "- product_spotlight: {type, title, subtitle?, items: [3 items of {product (EXACT name from product_trends), note (1 practical prep, batching, combo, or upsell tip — do NOT repeat order counts), tag (1-2 words)}]} [server attaches photos, tomorrow's expected count, and peak day]\n"
-        + "- shift_focus: {type, title, subtitle (e.g. 'Typical busy times by meal period' — NEVER 'based on X past orders'), note (1 short shift-staffing sentence)} [server attaches meal-period tiles]\n"
-        + "- idea_list: {type, title (e.g. 'Actionable Ideas'), subtitle?, items: [3 concrete business ideas of {title, body, tag}]} [MUST match `strategic_ideas` 1-for-1]\n"
-        + "- callout_banner: {type, title, body (1-2 sentences highlighting a single operational alert or upcoming payday/holiday prep priority — NEVER a weather notice), tone: accent|info|warning|danger|success, icon: stock|rush|trend|check|idea}\n"
-        + "- weather_patterns: {type, title, subtitle?, max_items: 2-4} [optional bottom block only; if `weather_patterns_direction` is 'mixed', use 'How Weather Shifts Menu Demand']\n"
-        + "- split_row: {type: 'split_row', left: <block>, right: <block>} [allowed ONLY for alert_list, idea_list, callout_banner — NEVER product_spotlight or shift_focus]\n\n"
+        + "\nYou are writing the store owner's LEAN daily 'AI Insight' executive brief using the widget catalog below. "
+        + "Do NOT build a KPI dashboard — the Overview tab ALREADY shows the 7-day sales curve, Shift Snapshot numbers (tomorrow, payday, peak, rush hours), Expected Top Sellers, and Peak Order Hours. "
+        + "Every single line on this page must share a real, non-obvious takeaway or concrete action an owner could not spot in one second on Overview.\n"
+        + "Framing & anti-fluff rules:\n"
+        + "- Frame `hero_brief` around TOMORROW (`tomorrow_brief`). If `tomorrow_brief.is_notable` is false (a calm shift), state tomorrow's quiet count briefly and point to the standout day in `standout_upcoming_days` (e.g. payday, holiday, or peak day).\n"
+        + "- STRICT ANTI-REPETITION: Never restate the hero headline inside `insight_list` or `idea_list`.\n"
+        + "- BANNED GENERIC ADVICE: Never write vague tips like 'watch lunch and dinner', 'schedule staff for peak hours', 'keep prep lean', 'keep drinks cold/stocked', or 'get extra stock ready' without naming a SPECIFIC ingredient, menu item, rising/cooling dish, or receipt combo pair from DATA.\n"
+        + "- Aim for ONLY 2 to 4 crisp, full-width sections (shorter is better on calm days — never pad with filler):\n"
+        + "  1. `hero_brief` (ALWAYS first).\n"
+        + "  2. `alert_list` (ONLY if `ingredient_restock_estimates` with low/out stock or `low_stock_products` is non-empty — include exact stock left, restock qty+unit, and needed_by date).\n"
+        + "  3. `insight_list` (OPTIONAL — title 'Worth Watching'): include 2 to 3 genuinely interesting findings pulled ONLY from `rising_items` (tag 'Rising'), `cooling_items` (tag 'Slow Mover'), `basket_pairings` (tag 'Combo Pair'), or a notable calendar shift in `standout_upcoming_days` (tag 'Payday' / 'Peak Day'). Skip this entire block if those lists have nothing truly meaningful.\n"
+        + "  4. `idea_list` (title 'Actionable Ideas'): 3 sharp, DISTINCT, ready-to-run actions grounded in specific items from `basket_pairings` (real bundle/upsell), `cooling_items` (revive or trim prep), `rising_items` (batch ahead), or low-stock items/ingredients (restock timing before payday/peak). Copy those EXACT SAME 3 ideas into `strategic_ideas` so counts match 1-for-1.\n"
+        + "  5. `weather_patterns` (OPTIONAL bottom block — skip unless weather creates a clear prep adjustment).\n"
+        + "- Do NOT emit `kpi_strip`, `product_spotlight`, `shift_focus`, or `split_row`.\n\n"
+        + "UI COMPONENT CATALOG (exact `type` names):\n"
+        + "- hero_brief: {type, eyebrow (2-4 words, e.g. 'Prep for Saturday', 'Restock Priority', 'Payday Ahead'), headline (<=20 words using EXACT numbers from DATA), subtext (1 crisp sentence adding what matters next — do not paraphrase the headline), tone: success|warning|danger|accent}\n"
+        + "- alert_list: {type, title ('What Needs Attention'), subtitle?, items: [1-5 items of {title, detail, badge: 'Restock'|'Prep'|'Review', tag, tone: danger|warning|accent}]}\n"
+        + "- insight_list: {type, title ('Worth Watching'), subtitle?, items: [2-3 items of {title (<=6 words), detail (1-2 sharp sentences citing the real % or pairing or pace shift — never raw lifetime sample counts), tag ('Rising'|'Slow Mover'|'Combo Pair'|'Payday'|'Peak Day'), tone: success|warning|accent}]}\n"
+        + "- callout_banner: {type, title, body (1-2 sentences for ONE major payday/holiday or urgent anomaly — NEVER weather), tone: accent|info|warning|danger|success, icon: stock|rush|trend|check|idea}\n"
+        + "- idea_list: {type, title ('Actionable Ideas'), subtitle?, items: [3 concrete actions of {title (<=6 words), body (1-2 specific sentences naming real menu items, pairings, or ingredients), tag (1-3 words, e.g. 'Combo Upsell', 'Trim Prep', 'Restock Early', 'Revive Item')}]}\n"
+        + "- weather_patterns: {type, title, subtitle?, max_items: 2-4}\n\n"
         + "Return a valid JSON object with:\n"
         + "1. 'status': 'action_needed' | 'opportunity' | 'stable' | 'no_significant_changes'\n"
-        + "2. 'eyebrow': short 2-4 word label (e.g. 'Prep for Saturday', 'Restock Priority', 'Busiest Day Friday', 'Payday Ahead')\n"
-        + "3. 'headline': 1 short, plain-English sentence (<=22 words) focused on tomorrow and/or the standout upcoming day\n"
-        + "4. 'strategic_ideas': 3 specific, practical ideas ({'title', 'idea', 'impact_tag'} — clean human tags, NO snake_case, matching `idea_list`)\n"
-        + "5. 'recommendations': 0-5 clear actions including exact recommended_restock_qty + unit ({'product', 'category', 'summary', 'suggested_action', 'severity'})\n"
-        + "6. 'ui_plan': {'layout_rationale': '1 sentence explaining why you focused on these days and sections', 'blocks': [...]}\n\n"
+        + "2. 'eyebrow': short 2-4 word label\n"
+        + "3. 'headline': 1 short, plain-English sentence (<=20 words)\n"
+        + "4. 'strategic_ideas': 3 specific ideas ({'title', 'idea', 'impact_tag'} — matching `idea_list` 1-for-1)\n"
+        + "5. 'recommendations': 0-5 clear actions including exact recommended_restock_qty + unit when restocking ({'product', 'category', 'summary', 'suggested_action', 'severity'})\n"
+        + "6. 'ui_plan': {'layout_rationale': '1 sentence explaining why you chose these blocks', 'blocks': [...]}\n\n"
         + "DATA:\n"
         + json.dumps(payload, default=str)
     )
@@ -1871,11 +1941,24 @@ def _run_company_insights(sb, company_id: str) -> dict:
         low_stock_products=low_stock_products,
     )
     for blk in blocks:
-        if blk.get("type") == "hero_brief" and blk.get("headline"):
+        bt = blk.get("type")
+        if bt == "hero_brief" and blk.get("headline"):
             blk["headline"] = _fix_hallucinated_order_counts(str(blk["headline"]), valid_order_anchors)
-            if _has_internal_leak(str(blk.get("subtext") or "")):
-                blk.pop("subtext", None)
+            if blk.get("subtext"):
+                sub_fixed = _fix_hallucinated_order_counts(str(blk["subtext"]), valid_order_anchors)
+                if _has_internal_leak(sub_fixed):
+                    blk.pop("subtext", None)
+                else:
+                    blk["subtext"] = sub_fixed
             blk["focus_label"] = f"For {tomorrow_brief.get('short_label')}" if tomorrow_brief.get("short_label") else ""
+        elif bt == "insight_list" and isinstance(blk.get("items"), list):
+            for it in blk["items"]:
+                if isinstance(it, dict) and it.get("detail"):
+                    it["detail"] = _fix_hallucinated_order_counts(str(it["detail"]), valid_order_anchors)
+        elif bt == "idea_list" and isinstance(blk.get("items"), list):
+            for it in blk["items"]:
+                if isinstance(it, dict) and it.get("body"):
+                    it["body"] = _fix_hallucinated_order_counts(str(it["body"]), valid_order_anchors)
 
     synced_ideas = ideas
     for blk in blocks:
@@ -1903,6 +1986,8 @@ def _run_company_insights(sb, company_id: str) -> dict:
         "status": status,
         "tomorrow_brief": tomorrow_brief,
         "standout_upcoming_days": standout_upcoming_days,
+        "menu_momentum": {"rising": rising_items, "cooling": cooling_items},
+        "basket_pairings": basket_pairings,
         "strategic_ideas": synced_ideas,
         "recommendations": recs,
         "model_used": used_model,
@@ -1973,7 +2058,7 @@ def health():
     return {
         "ok": True,
         "service": "struix-insights-api",
-        "version": "3.3.0",
+        "version": "3.4.0",
         "genui_enabled": True,
         "model": GEMINI_MODEL,
         "fallback_model": GEMINI_FALLBACK_MODEL,
