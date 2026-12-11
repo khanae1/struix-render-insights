@@ -363,6 +363,7 @@ def _generate_and_save_forecasts(
 
             forecast_rows.append(
                 {
+                    "company_id": company_id,
                     "branch_id": bid,
                     "product_id": pid,
                     "forecast_date": fdate.isoformat(),
@@ -403,6 +404,7 @@ def _generate_and_save_forecasts(
             try:
                 minimal_rows = [
                     {
+                        "company_id": r["company_id"],
                         "branch_id": r["branch_id"],
                         "product_id": r["product_id"],
                         "forecast_date": r["forecast_date"],
