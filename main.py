@@ -18,7 +18,7 @@ SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash").strip()
+GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite").strip()
 STRUIX_API_SECRET = os.getenv("STRUIX_API_SECRET", "").strip()
 
 PHT_TZ = timezone(timedelta(hours=8))
@@ -489,12 +489,18 @@ def _call_gemini_with_fallback(prompt: str) -> tuple[dict | None, str | None, st
         return None, None, "GEMINI_API_KEY not configured"
 
     candidates: list[str] = []
-    for m in ("gemini-3.5-flash-lite", GEMINI_MODEL, GEMINI_FALLBACK_MODEL, "gemini-2.5-flash", "gemini-2.5-flash-lite"):
-        if m and m not in candidates:
+    for m in (
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3.6-flash",
+        GEMINI_MODEL,
+        GEMINI_FALLBACK_MODEL,
+    ):
+        if m and m not in candidates and not m.startswith("gemini-2.5-"):
             candidates.append(m)
 
     client = genai.Client(api_key=GEMINI_API_KEY)
-    last_err = None
+    errors: list[str] = []
     for model_name in candidates:
         try:
             resp = client.models.generate_content(
@@ -502,14 +508,22 @@ def _call_gemini_with_fallback(prompt: str) -> tuple[dict | None, str | None, st
                 contents=prompt,
                 config={"response_mime_type": "application/json"},
             )
-            parsed = json.loads(resp.text)
+            raw_text = (resp.text or "").strip()
+            if raw_text.startswith("```"):
+                raw_text = raw_text.strip("`").strip()
+                if raw_text.lower().startswith("json"):
+                    raw_text = raw_text[4:].strip()
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                parsed = parsed[0]
             if isinstance(parsed, dict):
                 return parsed, model_name, None
+            errors.append(f"{model_name}: unexpected JSON type {type(parsed).__name__}")
         except Exception as exc:
-            last_err = f"{model_name}: {exc}"
+            errors.append(f"{model_name}: {exc}")
             print(f"[STRUIX AI] Gemini call failed on {model_name}: {exc}")
             continue
-    return None, None, last_err
+    return None, None, " | ".join(errors) if errors else "No Gemini models succeeded"
 
 
 def _run_company_insights(sb, company_id: str) -> dict:
