@@ -31,7 +31,7 @@ PHT_TZ = timezone(timedelta(hours=8))
 CANCELLED_STATUSES = {"cancelled", "canceled", "void", "voided", "refunded"}
 MAX_HISTORY_DAYS = 730
 
-app = FastAPI(title="STRUIX Plain-English Insights API (Render)", version="3.0.0")
+app = FastAPI(title="STRUIX Plain-English Insights API (Render)", version="3.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -575,6 +575,505 @@ def _build_fallback_ai_brief(
     }
 
 
+
+ALLOWED_TONES = {"neutral", "accent", "success", "warning", "danger", "info"}
+ALLOWED_CALLOUT_ICONS = {"weather", "stock", "rush", "trend", "check", "idea"}
+ALLOWED_SPLIT_TYPES = {"alert_list", "idea_list", "callout_banner", "product_spotlight", "shift_focus"}
+SINGLETON_BLOCK_TYPES = {"hero_brief", "weather_strip", "weather_patterns", "shift_focus"}
+
+
+def _clean_text(val: Any, max_len: int = 280) -> str:
+    s = " ".join(str(val or "").strip().split())
+    return s[:max_len].rstrip() if len(s) > max_len else s
+
+
+def _clean_human_tag(val: Any, default: str = "") -> str:
+    s = _clean_text(val, 40)
+    if not s:
+        return default
+    if "_" in s:
+        s = " ".join(w.capitalize() for w in s.replace("-", "_").split("_") if w)
+    return s
+
+
+def _clean_tone(val: Any, default: str = "neutral") -> str:
+    t = str(val or "").strip().lower()
+    return t if t in ALLOWED_TONES else default
+
+
+def _status_default_eyebrow(status: str) -> str:
+    mapping = {
+        "action_needed": "ACTION NEEDED",
+        "urgent": "NEEDS ATTENTION",
+        "opportunity": "GROWTH OPPORTUNITY",
+        "stable": "STEADY OUTLOOK",
+        "no_significant_changes": "ON TRACK",
+    }
+    return mapping.get(status, "DAILY BRIEF")
+
+
+def _status_default_tone(status: str) -> str:
+    if status in ("urgent", "critical", "alert"):
+        return "danger"
+    if status in ("action_needed", "attention", "watch"):
+        return "warning"
+    if status in ("stable", "no_significant_changes"):
+        return "success"
+    return "accent"
+
+
+def _summarize_block_types(blocks: list[dict]) -> list[str]:
+    out = []
+    for b in blocks:
+        t = str(b.get("type") or "")
+        if t == "split_row":
+            lt = str((b.get("left") or {}).get("type") or "")
+            rt = str((b.get("right") or {}).get("type") or "")
+            out.append(f"split_row({lt},{rt})")
+        elif t:
+            out.append(t)
+    return out
+
+
+def _validate_single_block(
+    raw: Any,
+    *,
+    status: str,
+    headline: str,
+    eyebrow: str,
+    upcoming_weather: list[dict],
+    weather_patterns: list[dict],
+    peak_hours: dict | None,
+    prod_by_lower: dict[str, dict],
+    seen_singletons: set[str],
+    allow_split: bool = True,
+) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    btype = str(raw.get("type") or "").strip().lower()
+    if not btype:
+        return None
+    if btype in SINGLETON_BLOCK_TYPES and btype in seen_singletons:
+        return None
+
+    if btype == "split_row":
+        if not allow_split:
+            return None
+        left_raw = raw.get("left")
+        right_raw = raw.get("right")
+        lt = str(left_raw.get("type") or "").strip().lower() if isinstance(left_raw, dict) else ""
+        rt = str(right_raw.get("type") or "").strip().lower() if isinstance(right_raw, dict) else ""
+        left = (
+            _validate_single_block(
+                left_raw,
+                status=status,
+                headline=headline,
+                eyebrow=eyebrow,
+                upcoming_weather=upcoming_weather,
+                weather_patterns=weather_patterns,
+                peak_hours=peak_hours,
+                prod_by_lower=prod_by_lower,
+                seen_singletons=seen_singletons,
+                allow_split=False,
+            )
+            if lt in ALLOWED_SPLIT_TYPES
+            else None
+        )
+        right = (
+            _validate_single_block(
+                right_raw,
+                status=status,
+                headline=headline,
+                eyebrow=eyebrow,
+                upcoming_weather=upcoming_weather,
+                weather_patterns=weather_patterns,
+                peak_hours=peak_hours,
+                prod_by_lower=prod_by_lower,
+                seen_singletons=seen_singletons,
+                allow_split=False,
+            )
+            if rt in ALLOWED_SPLIT_TYPES
+            else None
+        )
+        if left and right:
+            return {"type": "split_row", "left": left, "right": right}
+        return left or right
+
+    if btype == "hero_brief":
+        b_headline = _clean_text(raw.get("headline") or headline, 220)
+        if not b_headline:
+            return None
+        b_eyebrow = _clean_human_tag(raw.get("eyebrow") or eyebrow, _status_default_eyebrow(status)).upper()
+        b_subtext = _clean_text(raw.get("subtext"), 220)
+        seen_singletons.add("hero_brief")
+        out: dict[str, Any] = {
+            "type": "hero_brief",
+            "eyebrow": b_eyebrow,
+            "headline": b_headline,
+            "tone": _clean_tone(raw.get("tone"), _status_default_tone(status)),
+        }
+        if b_subtext:
+            out["subtext"] = b_subtext
+        return out
+
+    if btype == "callout_banner":
+        title = _clean_text(raw.get("title"), 90)
+        body = _clean_text(raw.get("body"), 260)
+        if not title and not body:
+            return None
+        icon = str(raw.get("icon") or "idea").strip().lower()
+        if icon not in ALLOWED_CALLOUT_ICONS:
+            icon = "idea"
+        return {
+            "type": "callout_banner",
+            "title": title or "Key Takeaway",
+            "body": body,
+            "tone": _clean_tone(raw.get("tone"), "accent"),
+            "icon": icon,
+        }
+
+    if btype == "kpi_strip":
+        raw_items = raw.get("items")
+        if not isinstance(raw_items, list):
+            return None
+        items = []
+        for it in raw_items[:4]:
+            if not isinstance(it, dict):
+                continue
+            lbl = _clean_text(it.get("label"), 48)
+            val = _clean_text(it.get("value"), 48)
+            if not lbl or not val:
+                continue
+            detail = _clean_text(it.get("detail"), 80)
+            entry = {
+                "label": lbl,
+                "value": val,
+                "tone": _clean_tone(it.get("tone"), "neutral"),
+            }
+            if detail:
+                entry["detail"] = detail
+            items.append(entry)
+        if len(items) < 2:
+            return None
+        out = {"type": "kpi_strip", "items": items}
+        title = _clean_text(raw.get("title"), 64)
+        if title:
+            out["title"] = title
+        return out
+
+    if btype == "alert_list":
+        raw_items = raw.get("items")
+        if not isinstance(raw_items, list):
+            return None
+        items = []
+        for it in raw_items[:5]:
+            if not isinstance(it, dict):
+                continue
+            title = _clean_text(it.get("title") or it.get("product"), 80)
+            detail = _clean_text(it.get("detail") or it.get("suggested_action") or it.get("summary"), 260)
+            if not title or not detail:
+                continue
+            badge = _clean_human_tag(it.get("badge"), "Restock" if "stock" in detail.lower() or "buy" in detail.lower() else "Review")
+            tag = _clean_human_tag(it.get("tag") or it.get("category"), "Action")
+            items.append(
+                {
+                    "title": title,
+                    "detail": detail,
+                    "tone": _clean_tone(it.get("tone"), "warning"),
+                    "badge": badge,
+                    "tag": tag,
+                }
+            )
+        if not items:
+            return None
+        out = {
+            "type": "alert_list",
+            "title": _clean_text(raw.get("title"), 64) or "What Needs Attention",
+            "items": items,
+        }
+        subtitle = _clean_text(raw.get("subtitle"), 140)
+        if subtitle:
+            out["subtitle"] = subtitle
+        return out
+
+    if btype == "idea_list":
+        raw_items = raw.get("items")
+        if not isinstance(raw_items, list):
+            return None
+        items = []
+        for it in raw_items[:4]:
+            if not isinstance(it, dict):
+                continue
+            title = _clean_text(it.get("title"), 90)
+            body = _clean_text(it.get("body") or it.get("idea"), 260)
+            if not title and not body:
+                continue
+            items.append(
+                {
+                    "title": title or "Idea",
+                    "body": body,
+                    "tag": _clean_human_tag(it.get("tag") or it.get("impact_tag")),
+                }
+            )
+        if not items:
+            return None
+        out = {
+            "type": "idea_list",
+            "title": _clean_text(raw.get("title"), 64) or "Recommended Ideas",
+            "items": items,
+        }
+        subtitle = _clean_text(raw.get("subtitle"), 140)
+        if subtitle:
+            out["subtitle"] = subtitle
+        return out
+
+    if btype == "weather_strip":
+        if not upcoming_weather:
+            return None
+        seen_singletons.add("weather_strip")
+        out = {
+            "type": "weather_strip",
+            "title": _clean_text(raw.get("title"), 64) or "7-Day Local Weather",
+            "branches": upcoming_weather,
+        }
+        subtitle = _clean_text(raw.get("subtitle"), 140)
+        focus_note = _clean_text(raw.get("focus_note"), 200)
+        if subtitle:
+            out["subtitle"] = subtitle
+        if focus_note:
+            out["focus_note"] = focus_note
+        return out
+
+    if btype == "weather_patterns":
+        if not weather_patterns:
+            return None
+        try:
+            max_items = max(2, min(6, int(raw.get("max_items", 4))))
+        except (TypeError, ValueError):
+            max_items = 4
+        seen_singletons.add("weather_patterns")
+        out = {
+            "type": "weather_patterns",
+            "title": _clean_text(raw.get("title"), 64) or "Weather & Menu Patterns",
+            "max_items": max_items,
+            "items": weather_patterns[:max_items],
+        }
+        subtitle = _clean_text(raw.get("subtitle"), 140)
+        if subtitle:
+            out["subtitle"] = subtitle
+        return out
+
+    if btype == "product_spotlight":
+        raw_items = raw.get("items")
+        if not isinstance(raw_items, list):
+            return None
+        items = []
+        used_names: set[str] = set()
+        for it in raw_items[:4]:
+            if not isinstance(it, dict):
+                continue
+            pname_raw = _clean_text(it.get("product") or it.get("name"), 80)
+            key = pname_raw.lower()
+            fact = prod_by_lower.get(key)
+            if not fact or key in used_names:
+                continue
+            used_names.add(key)
+            entry: dict[str, Any] = {
+                "product": str(fact.get("product") or pname_raw),
+                "note": _clean_text(it.get("note") or it.get("reason"), 160),
+                "tag": _clean_human_tag(it.get("tag"), "Spotlight"),
+                "last_7d": int(round(_num(fact.get("last7_units")))),
+            }
+            if fact.get("expected_next_7d_orders") is not None:
+                entry["expected_7d"] = int(round(_num(fact.get("expected_next_7d_orders"))))
+            if fact.get("current_stock") is not None:
+                cur_s = _num(fact.get("current_stock"))
+                entry["current_stock"] = int(cur_s) if float(cur_s).is_integer() else round(cur_s, 1)
+            items.append(entry)
+        if not items:
+            return None
+        out = {
+            "type": "product_spotlight",
+            "title": _clean_text(raw.get("title"), 64) or "Menu Spotlight",
+            "items": items,
+        }
+        subtitle = _clean_text(raw.get("subtitle"), 140)
+        if subtitle:
+            out["subtitle"] = subtitle
+        return out
+
+    if btype == "shift_focus":
+        if not peak_hours or not isinstance(peak_hours.get("daypart_share_pct"), dict) or not peak_hours["daypart_share_pct"]:
+            return None
+        seen_singletons.add("shift_focus")
+        out = {
+            "type": "shift_focus",
+            "title": _clean_text(raw.get("title"), 64) or "Busiest Meal Periods",
+            "peak_order_hours": peak_hours,
+        }
+        subtitle = _clean_text(raw.get("subtitle"), 140)
+        note = _clean_text(raw.get("note"), 200)
+        if subtitle:
+            out["subtitle"] = subtitle
+        if note:
+            out["note"] = note
+        return out
+
+    return None
+
+
+def _build_fallback_ui_plan(
+    *,
+    status: str,
+    eyebrow: str,
+    headline: str,
+    recs: list[dict],
+    ideas: list[dict],
+    upcoming_weather: list[dict],
+    weather_patterns: list[dict],
+) -> list[dict]:
+    blocks: list[dict] = [
+        {
+            "type": "hero_brief",
+            "eyebrow": eyebrow,
+            "headline": headline,
+            "tone": _status_default_tone(status),
+        }
+    ]
+    alert_items = []
+    for rec in recs[:5]:
+        if not isinstance(rec, dict):
+            continue
+        sev = str(rec.get("severity") or "").strip().lower()
+        tone = "danger" if sev in ("high", "critical", "urgent") else ("warning" if sev in ("medium", "moderate") else "accent")
+        cat = _clean_human_tag(rec.get("category"), "Action")
+        prod = _clean_text(rec.get("product") or cat, 80)
+        summary = _clean_text(rec.get("summary"), 160)
+        action = _clean_text(rec.get("suggested_action"), 160)
+        detail = f"{summary} {action}".strip() if summary and action and action not in summary else (action or summary)
+        if detail:
+            alert_items.append(
+                {
+                    "title": prod,
+                    "detail": detail,
+                    "tone": tone,
+                    "badge": "Restock" if "stock" in (cat + " " + detail).lower() else "Review",
+                    "tag": cat,
+                }
+            )
+    if alert_items:
+        blocks.append({"type": "alert_list", "title": "What Needs Attention", "items": alert_items})
+
+    idea_items = []
+    for idea in ideas[:3]:
+        if not isinstance(idea, dict):
+            continue
+        body = _clean_text(idea.get("idea") or idea.get("body"), 260)
+        title = _clean_text(idea.get("title") or "Business Idea", 90)
+        if title or body:
+            idea_items.append(
+                {
+                    "title": title,
+                    "body": body,
+                    "tag": _clean_human_tag(idea.get("impact_tag") or idea.get("tag")),
+                }
+            )
+    if idea_items:
+        blocks.append({"type": "idea_list", "title": "Recommended Ideas", "items": idea_items})
+
+    if upcoming_weather:
+        blocks.append({"type": "weather_strip", "title": "7-Day Local Weather", "branches": upcoming_weather})
+    if weather_patterns:
+        blocks.append(
+            {
+                "type": "weather_patterns",
+                "title": "Weather & Menu Patterns",
+                "max_items": 4,
+                "items": weather_patterns[:4],
+            }
+        )
+    return blocks
+
+
+def _validate_and_hydrate_ui_plan(
+    ai: dict,
+    *,
+    source: str,
+    status: str,
+    eyebrow: str,
+    headline: str,
+    recs: list[dict],
+    ideas: list[dict],
+    upcoming_weather: list[dict],
+    weather_patterns: list[dict],
+    peak_hours: dict | None,
+    product_facts: list[dict],
+) -> tuple[list[dict], str, str]:
+    """
+    Validate Gemini's self-authored ui_plan.blocks against the safe Flutter
+    widget catalog and hydrate factual blocks strictly from real backend data.
+    Returns (blocks, layout_author, layout_rationale).
+    """
+    prod_by_lower: dict[str, dict] = {}
+    for pf in product_facts:
+        name = str(pf.get("product") or "").strip().lower()
+        if name and name not in prod_by_lower:
+            prod_by_lower[name] = pf
+
+    raw_plan = ai.get("ui_plan") if isinstance(ai, dict) else None
+    raw_blocks = raw_plan.get("blocks") if isinstance(raw_plan, dict) else None
+    rationale = _clean_text(raw_plan.get("layout_rationale"), 220) if isinstance(raw_plan, dict) else ""
+
+    if source == "gemini" and isinstance(raw_blocks, list) and raw_blocks:
+        seen_singletons: set[str] = set()
+        validated: list[dict] = []
+        for raw_b in raw_blocks:
+            if len(validated) >= 6:
+                break
+            b = _validate_single_block(
+                raw_b,
+                status=status,
+                headline=headline,
+                eyebrow=eyebrow,
+                upcoming_weather=upcoming_weather,
+                weather_patterns=weather_patterns,
+                peak_hours=peak_hours,
+                prod_by_lower=prod_by_lower,
+                seen_singletons=seen_singletons,
+                allow_split=True,
+            )
+            if b is not None:
+                validated.append(b)
+
+        if validated:
+            has_hero = any(b.get("type") == "hero_brief" for b in validated)
+            if not has_hero and headline:
+                validated.insert(
+                    0,
+                    {
+                        "type": "hero_brief",
+                        "eyebrow": eyebrow,
+                        "headline": headline,
+                        "tone": _status_default_tone(status),
+                    },
+                )
+            elif has_hero and validated[0].get("type") != "hero_brief":
+                hero = next(b for b in validated if b.get("type") == "hero_brief")
+                validated = [hero] + [b for b in validated if b.get("type") != "hero_brief"]
+            return validated[:6], "gemini", rationale
+
+    fallback_blocks = _build_fallback_ui_plan(
+        status=status,
+        eyebrow=eyebrow,
+        headline=headline,
+        recs=recs,
+        ideas=ideas,
+        upcoming_weather=upcoming_weather,
+        weather_patterns=weather_patterns,
+    )
+    return fallback_blocks, "system_fallback", ""
+
+
 def _call_gemini_with_fallback(prompt: str) -> tuple[dict | None, str | None, str | None]:
     if not GEMINI_API_KEY:
         return None, None, "GEMINI_API_KEY not configured"
@@ -597,7 +1096,7 @@ def _call_gemini_with_fallback(prompt: str) -> tuple[dict | None, str | None, st
             resp = client.models.generate_content(
                 model=model_name,
                 contents=prompt,
-                config={"response_mime_type": "application/json"},
+                config={"response_mime_type": "application/json", "temperature": 0.4},
             )
             raw_text = (resp.text or "").strip()
             if raw_text.startswith("```"):
@@ -811,11 +1310,28 @@ def _run_company_insights(sb, company_id: str) -> dict:
 
     prompt = (
         PLAIN_ENGLISH_RULES
-        + "\nReturn a valid JSON object with:\n"
+        + "\nYou are also designing the layout and presentation order of the store owner's 'AI Insight' page using the safe UI component catalog below. "
+        + "Choose ONLY the blocks that genuinely matter most today, put the highest-priority block near the top, write clear custom titles/subtitles tailored to today's situation, "
+        + "and optionally pair two compact complementary blocks side-by-side inside a `split_row`. "
+        + "Do NOT repeat the same information in two blocks, do NOT invent any numbers, products, or weather not present in DATA, and aim for 3 to 5 strong top-level blocks.\n\n"
+        + "UI COMPONENT CATALOG (use exact `type` names):\n"
+        + "- hero_brief: {type, eyebrow (2-4 words), headline (<=22 words), subtext (1 crisp sentence of context), tone: success|warning|danger|accent} [always first]\n"
+        + "- callout_banner: {type, title, body (1-2 sentences highlighting today's single biggest driver, rain shift, rush tip, or stock risk), tone: accent|info|warning|danger|success, icon: weather|stock|rush|trend|check|idea}\n"
+        + "- kpi_strip: {type, title?, items: [2-4 items of {label, value, detail?, tone: neutral|accent|success|warning|danger}]} [use exact figures from DATA]\n"
+        + "- alert_list: {type, title, subtitle?, items: [1-5 items of {title, detail, badge: 'Restock'|'Prep'|'Review', tag, tone: danger|warning|accent}]} [include all low/out-of-stock ingredients with stock left, restock qty+unit, and needed_by]\n"
+        + "- idea_list: {type, title, subtitle?, items: [1-3 items of {title, body, tag}]}\n"
+        + "- product_spotlight: {type, title, subtitle?, items: [2-3 items of {product (EXACT product name from product_trends), note (1 concise prep/promo reason), tag (2 words)}]} [server attaches photos & exact counts]\n"
+        + "- weather_strip: {type, title, subtitle?, focus_note (1 short actionable weather prep sentence)} [include ONLY if branch_weather_next_7d is non-empty; server attaches 7-day forecast]\n"
+        + "- weather_patterns: {type, title, subtitle?, max_items: 2-6} [include ONLY if weather_product_patterns is non-empty; server attaches historical rain/heat product charts]\n"
+        + "- shift_focus: {type, title, subtitle?, note (1 short staffing/prep sentence)} [include ONLY if peak_order_hours has meaningful completed orders; server attaches meal-period tiles]\n"
+        + "- split_row: {type: 'split_row', left: <block>, right: <block>} [side-by-side desktop row; allowed child types: alert_list, idea_list, callout_banner, product_spotlight, shift_focus; no nesting]\n\n"
+        + "Return a valid JSON object with:\n"
         + "1. 'status': 'action_needed' | 'opportunity' | 'stable' | 'no_significant_changes'\n"
-        + "2. 'headline': 1 short, plain-English sentence (<=22 words)\n"
-        + "3. 'strategic_ideas': 0-3 simple, practical ideas ({'title', 'idea', 'impact_tag'} — clean human tags, NO snake_case)\n"
-        + "4. 'recommendations': 0-5 clear actions including exact recommended_restock_qty + unit ({'product', 'category', 'summary', 'suggested_action', 'severity'})\n\n"
+        + "2. 'eyebrow': short 2-4 word label summarizing today's mood (e.g. 'Rainy Week Ahead', 'Steady Demand', 'Restock Priority')\n"
+        + "3. 'headline': 1 short, plain-English sentence (<=22 words)\n"
+        + "4. 'strategic_ideas': 0-3 simple, practical ideas ({'title', 'idea', 'impact_tag'} — clean human tags, NO snake_case)\n"
+        + "5. 'recommendations': 0-5 clear actions including exact recommended_restock_qty + unit ({'product', 'category', 'summary', 'suggested_action', 'severity'})\n"
+        + "6. 'ui_plan': {'layout_rationale': '1 sentence explaining why you chose and ordered these sections today', 'blocks': [...]}\n\n"
         + "DATA:\n"
         + json.dumps(payload, default=str)
     )
@@ -828,118 +1344,44 @@ def _run_company_insights(sb, company_id: str) -> dict:
         ai = _build_fallback_ai_brief(product_facts, ingredient_estimates, total_next7_orders)
 
     status = str(ai.get("status", "action_needed") or "action_needed").strip().lower()
+    eyebrow = _clean_human_tag(ai.get("eyebrow"), _status_default_eyebrow(status)).upper()
     headline = str(ai.get("headline", "") or "").strip()
     ideas = ai.get("strategic_ideas") if isinstance(ai.get("strategic_ideas"), list) else []
     recs = ai.get("recommendations") if isinstance(ai.get("recommendations"), list) else []
 
-    out_cnt = sum(1 for x in ingredient_estimates if x.get("status") == "out_of_stock")
-    low_cnt = sum(1 for x in ingredient_estimates if x.get("status") == "low_stock")
-    top_by_7d = sorted(product_facts, key=lambda x: -x["last7_units"])
-    top_prod = top_by_7d[0] if top_by_7d else None
-    total_last7 = sum(x.get("last7_units", 0) for x in product_facts)
-
-    hero_metrics = []
-    if top_prod and top_prod.get("product") and top_prod.get("last7_units", 0) > 0:
-        hero_metrics.append(
-            {
-                "label": "Top Seller (7d)",
-                "value": f"{top_prod['product']} ({int(round(top_prod['last7_units']))} orders)",
-                "tone": "accent",
-            }
-        )
-    if total_last7 > 0:
-        hero_metrics.append(
-            {
-                "label": "Past 7 Days Volume",
-                "value": f"{int(round(total_last7))} orders",
-                "tone": "neutral",
-            }
-        )
-    if total_next7_orders > 0:
-        hero_metrics.append(
-            {
-                "label": "Expected Next 7 Days",
-                "value": f"~{int(round(total_next7_orders))} orders",
-                "tone": "accent",
-            }
-        )
-    hero_metrics.append(
-        {
-            "label": "Stock Alerts",
-            "value": f"{out_cnt} out · {low_cnt} low" if (out_cnt + low_cnt) > 0 else "All healthy",
-            "tone": "danger" if out_cnt > 0 else ("warning" if low_cnt > 0 else "success"),
-        }
+    blocks, layout_author, layout_rationale = _validate_and_hydrate_ui_plan(
+        ai,
+        source=source,
+        status=status,
+        eyebrow=eyebrow,
+        headline=headline,
+        recs=recs,
+        ideas=ideas,
+        upcoming_weather=upcoming_weather,
+        weather_patterns=weather_patterns,
+        peak_hours=peak_hours,
+        product_facts=product_facts,
     )
-
-    alert_items = []
-    for rec in recs[:5]:
-        if not isinstance(rec, dict):
-            continue
-        sev = str(rec.get("severity") or "").strip().lower()
-        tone = "danger" if sev in ("high", "critical", "urgent") else ("warning" if sev in ("medium", "moderate") else "accent")
-        cat = str(rec.get("category") or "Action").strip()
-        prod = str(rec.get("product") or cat).strip()
-        summary = str(rec.get("summary") or "").strip()
-        action = str(rec.get("suggested_action") or "").strip()
-        detail = f"{summary} {action}".strip() if summary and action and action not in summary else (action or summary)
-        alert_items.append(
-            {
-                "title": prod,
-                "detail": detail,
-                "tone": tone,
-                "badge": "Restock" if "stock" in (cat + " " + detail).lower() else "Review",
-                "tag": cat,
-            }
-        )
-
-    idea_items = []
-    for idea in ideas[:3]:
-        if not isinstance(idea, dict):
-            continue
-        idea_items.append(
-            {
-                "title": str(idea.get("title") or "Business Idea").strip(),
-                "body": str(idea.get("idea") or idea.get("body") or "").strip(),
-                "tag": str(idea.get("impact_tag") or idea.get("tag") or "").strip(),
-            }
-        )
-
-    blocks = [
-        {
-            "type": "hero_brief",
-            "eyebrow": "DAILY BUSINESS BRIEF",
-            "headline": headline,
-            "metrics": hero_metrics,
-        }
-    ]
-    if alert_items:
-        blocks.append(
-            {
-                "type": "alert_list",
-                "title": "What Needs Attention",
-                "items": alert_items,
-            }
-        )
-    if idea_items:
-        blocks.append(
-            {
-                "type": "idea_list",
-                "title": "Recommended Ideas",
-                "items": idea_items,
-            }
-        )
+    ui_block_types = _summarize_block_types(blocks)
 
     report_payload = {
+        "eyebrow": eyebrow,
         "headline": headline,
         "status": status,
         "strategic_ideas": ideas,
         "recommendations": recs,
         "model_used": used_model,
         "forecast_method": forecast_method,
+        "layout_author": layout_author,
+        "layout_rationale": layout_rationale,
         "weather_next_7d": upcoming_weather,
         "weather_product_patterns": weather_patterns,
         "peak_order_hours": peak_hours,
-        "ui_plan": {"blocks": blocks},
+        "ui_plan": {
+            "layout_author": layout_author,
+            "layout_rationale": layout_rationale,
+            "blocks": blocks,
+        },
     }
 
     analysis_row = {
@@ -976,6 +1418,8 @@ def _run_company_insights(sb, company_id: str) -> dict:
         "headline": headline,
         "source": source,
         "model_used": used_model,
+        "layout_author": layout_author,
+        "ui_block_types": ui_block_types,
         "ai_error": ai_error,
         "sales_rows_read": sales_rows_read,
         "forecast_method": forecast_method,
@@ -994,7 +1438,8 @@ def health():
     return {
         "ok": True,
         "service": "struix-insights-api",
-        "version": "3.0.0",
+        "version": "3.1.0",
+        "genui_enabled": True,
         "model": GEMINI_MODEL,
         "fallback_model": GEMINI_FALLBACK_MODEL,
     }
