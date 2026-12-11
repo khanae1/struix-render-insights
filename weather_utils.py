@@ -194,8 +194,13 @@ def _finalize_weather_series(
         cur += timedelta(days=1)
 
     grid: list[dict[str, float | None]] = []
+    raw_present_flags: list[bool] = []
     for key in days:
         src = raw_by_day.get(key, {})
+        has_real = any(
+            src.get(f) is not None for f in ("temperature_2m_max", "precipitation_sum", "weather_code")
+        )
+        raw_present_flags.append(has_real)
         grid.append({f: src.get(f) for f in DAILY_WEATHER_FIELDS})
 
     for field in DAILY_WEATHER_FIELDS:
@@ -217,7 +222,7 @@ def _finalize_weather_series(
                 row[field] = DEFAULT_WEATHER_VALUES[field]
 
     out: dict[str, dict[str, Any]] = {}
-    for key, row in zip(days, grid):
+    for key, row, has_real in zip(days, grid, raw_present_flags):
         precip = max(0.0, float(row["precipitation_sum"] or 0.0))
         rain = max(0.0, float(row["rain_sum"] or 0.0))
         tmax = float(row["temperature_2m_max"] or DEFAULT_WEATHER_VALUES["temperature_2m_max"])
@@ -239,6 +244,7 @@ def _finalize_weather_series(
             "is_heavy_rain": 1.0 if eff_rain >= HEAVY_RAIN_MM_THRESHOLD else 0.0,
             "is_hot": 1.0 if tmax >= HOT_TEMP_C_THRESHOLD else 0.0,
             "label": wmo_code_to_label(wcode),
+            "is_estimated": not has_real,
         }
     return out
 
@@ -321,6 +327,22 @@ def fetch_branch_weather(
         _merge_open_meteo_daily(raw_by_day, fc_payload)
     except Exception as exc:
         errors.append(f"forecast: {exc}")
+        # Lighter retry without past_days if the combined forecast request timed out
+        try:
+            retry_payload = _http_get_json(
+                OPEN_METEO_FORECAST_URL,
+                {
+                    "latitude": round(lat, 5),
+                    "longitude": round(lon, 5),
+                    "forecast_days": forecast_days,
+                    "daily": daily_param,
+                    "timezone": tz,
+                },
+                timeout=max(timeout, 15),
+            )
+            _merge_open_meteo_daily(raw_by_day, retry_payload)
+        except Exception as exc2:
+            errors.append(f"forecast_retry: {exc2}")
 
     if not raw_by_day:
         result = ({}, False, " | ".join(errors) or "Empty Open-Meteo response")
