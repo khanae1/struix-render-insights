@@ -33,7 +33,7 @@ PHT_TZ = timezone(timedelta(hours=8))
 CANCELLED_STATUSES = {"cancelled", "canceled", "void", "voided", "refunded"}
 MAX_HISTORY_DAYS = 730
 
-app = FastAPI(title="STRUIX Plain-English Insights API (Render)", version="3.4.0")
+app = FastAPI(title="STRUIX Plain-English Insights API (Render)", version="3.5.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -1880,13 +1880,13 @@ def _run_company_insights(sb, company_id: str) -> dict:
         + "Every single line on this page must share a real, non-obvious takeaway or concrete action an owner could not spot in one second on Overview.\n"
         + "Framing & anti-fluff rules:\n"
         + "- Frame `hero_brief` around TOMORROW (`tomorrow_brief`). If `tomorrow_brief.is_notable` is false (a calm shift), state tomorrow's quiet count briefly and point to the standout day in `standout_upcoming_days` (e.g. payday, holiday, or peak day).\n"
-        + "- STRICT ANTI-REPETITION: Never restate the hero headline inside `insight_list` or `idea_list`.\n"
+        + "- STRICT ANTI-REPETITION: Never restate the hero headline inside `insight_list` or `idea_list`, and NEVER repeat any low-stock or restock item from `alert_list` inside `idea_list` (`alert_list` is the ONLY place for restocking).\n"
         + "- BANNED GENERIC ADVICE: Never write vague tips like 'watch lunch and dinner', 'schedule staff for peak hours', 'keep prep lean', 'keep drinks cold/stocked', or 'get extra stock ready' without naming a SPECIFIC ingredient, menu item, rising/cooling dish, or receipt combo pair from DATA.\n"
         + "- Aim for ONLY 2 to 4 crisp, full-width sections (shorter is better on calm days — never pad with filler):\n"
         + "  1. `hero_brief` (ALWAYS first).\n"
-        + "  2. `alert_list` (ONLY if `ingredient_restock_estimates` with low/out stock or `low_stock_products` is non-empty — include exact stock left, restock qty+unit, and needed_by date).\n"
+        + "  2. `alert_list` (ONLY place for low/out-of-stock restock items — include ONLY when `ingredient_restock_estimates` with low/out stock or `low_stock_products` is non-empty, stating exact stock left, exact integer/decimal qty to buy + unit, and needed_by date).\n"
         + "  3. `insight_list` (OPTIONAL — title 'Worth Watching'): include 2 to 3 genuinely interesting findings pulled ONLY from `rising_items` (tag 'Rising'), `cooling_items` (tag 'Slow Mover'), `basket_pairings` (tag 'Combo Pair'), or a notable calendar shift in `standout_upcoming_days` (tag 'Payday' / 'Peak Day'). Skip this entire block if those lists have nothing truly meaningful.\n"
-        + "  4. `idea_list` (title 'Actionable Ideas'): 3 sharp, DISTINCT, ready-to-run actions grounded in specific items from `basket_pairings` (real bundle/upsell), `cooling_items` (revive or trim prep), `rising_items` (batch ahead), or low-stock items/ingredients (restock timing before payday/peak). Copy those EXACT SAME 3 ideas into `strategic_ideas` so counts match 1-for-1.\n"
+        + "  4. `idea_list` (title 'Actionable Ideas'): 2 to 3 sharp, DISTINCT, non-restock growth or kitchen actions grounded in `basket_pairings` (bundle/upsell), `cooling_items` (concrete promo or prep cut), `rising_items` (batch ahead), or `standout_upcoming_days` (prep top expected dishes for payday/peak day). NEVER create a 'Restock ...' idea for an item already listed in `alert_list`. Copy those EXACT SAME ideas into `strategic_ideas` so counts match 1-for-1.\n"
         + "  5. `weather_patterns` (OPTIONAL bottom block — skip unless weather creates a clear prep adjustment).\n"
         + "- Do NOT emit `kpi_strip`, `product_spotlight`, `shift_focus`, or `split_row`.\n\n"
         + "UI COMPONENT CATALOG (exact `type` names):\n"
@@ -1894,7 +1894,7 @@ def _run_company_insights(sb, company_id: str) -> dict:
         + "- alert_list: {type, title ('What Needs Attention'), subtitle?, items: [1-5 items of {title, detail, badge: 'Restock'|'Prep'|'Review', tag, tone: danger|warning|accent}]}\n"
         + "- insight_list: {type, title ('Worth Watching'), subtitle?, items: [2-3 items of {title (<=6 words), detail (1-2 sharp sentences citing the real % or pairing or pace shift — never raw lifetime sample counts), tag ('Rising'|'Slow Mover'|'Combo Pair'|'Payday'|'Peak Day'), tone: success|warning|accent}]}\n"
         + "- callout_banner: {type, title, body (1-2 sentences for ONE major payday/holiday or urgent anomaly — NEVER weather), tone: accent|info|warning|danger|success, icon: stock|rush|trend|check|idea}\n"
-        + "- idea_list: {type, title ('Actionable Ideas'), subtitle?, items: [3 concrete actions of {title (<=6 words), body (1-2 specific sentences naming real menu items, pairings, or ingredients), tag (1-3 words, e.g. 'Combo Upsell', 'Trim Prep', 'Restock Early', 'Revive Item')}]}\n"
+        + "- idea_list: {type, title ('Actionable Ideas'), subtitle?, items: [2-3 concrete non-restock actions of {title (<=6 words), body (1-2 specific sentences naming real menu items, pairings, or peak days), tag (1-3 words, e.g. 'Combo Upsell', 'Trim Prep', 'Batch Ahead', 'Revive Item', 'Payday Prep')}]}\n"
         + "- weather_patterns: {type, title, subtitle?, max_items: 2-4}\n\n"
         + "Return a valid JSON object with:\n"
         + "1. 'status': 'action_needed' | 'opportunity' | 'stable' | 'no_significant_changes'\n"
@@ -1960,7 +1960,85 @@ def _run_company_insights(sb, company_id: str) -> dict:
                 if isinstance(it, dict) and it.get("body"):
                     it["body"] = _fix_hallucinated_order_counts(str(it["body"]), valid_order_anchors)
 
-    synced_ideas = ideas
+    alert_titles_norm: list[tuple[str, set[str]]] = []
+    _stop = {
+        "the", "and", "for", "with", "your", "only", "have", "left", "unit",
+        "units", "buy", "now", "restock", "early", "low", "out", "stock",
+        "critical", "order", "top", "item", "items", "safety", "level",
+        "before", "weekend", "payday", "rush", "remain", "remaining", "least",
+    }
+    _size_re = re.compile(r"^\d+(?:ml|oz|g|kg|l|pc|pcs)?$")
+    _lead_re = re.compile(
+        r"^(?:restock\s+early|restock|low\s+stock|critical\s+stock|buy|order|top\s+up)[:\s-]+",
+        re.I,
+    )
+    _restock_re = re.compile(
+        r"\b(?:restock|low\s+stock|safety\s+stock|out\s+of\s+stock|buy\s+(?:at\s+least\s+)?\d|units?\s+left|remain(?:s|ing)?)\b",
+        re.I,
+    )
+
+    def _item_sig(raw_text: str) -> tuple[str, set[str]]:
+        cleaned = _lead_re.sub("", str(raw_text or "").strip()).lower()
+        toks = {
+            w
+            for w in re.split(r"[^a-z0-9]+", cleaned)
+            if len(w) >= 3 and w not in _stop and not _size_re.match(w)
+        }
+        return cleaned, toks
+
+    def _is_dup_alert_restock(title_s: str, body_s: str, tag_s: str) -> bool:
+        if not alert_titles_norm or not _restock_re.search(f"{title_s} {body_s} {tag_s}"):
+            return False
+        idea_clean, _ = _item_sig(title_s)
+        _, idea_toks = _item_sig(f"{title_s} {body_s}")
+        for a_clean, a_toks in alert_titles_norm:
+            if len(a_clean) >= 3 and len(idea_clean) >= 3 and (
+                a_clean == idea_clean or a_clean in idea_clean or idea_clean in a_clean
+            ):
+                return True
+            if a_toks and idea_toks:
+                hits = len(a_toks & idea_toks)
+                if hits >= 2 or (len(a_toks) == 1 and hits == 1):
+                    return True
+        return False
+
+    for blk in blocks:
+        if blk.get("type") == "alert_list" and isinstance(blk.get("items"), list):
+            for it in blk["items"]:
+                if isinstance(it, dict):
+                    blob = f"{it.get('title', '')} {it.get('detail', '')} {it.get('badge', '')}"
+                    if _restock_re.search(blob):
+                        alert_titles_norm.append(_item_sig(str(it.get("title") or "")))
+
+    cleaned_blocks = []
+    for blk in blocks:
+        if blk.get("type") == "idea_list" and isinstance(blk.get("items"), list):
+            kept = [
+                it
+                for it in blk["items"]
+                if isinstance(it, dict)
+                and not _is_dup_alert_restock(
+                    str(it.get("title") or ""),
+                    str(it.get("body") or it.get("idea") or ""),
+                    str(it.get("tag") or it.get("impact_tag") or ""),
+                )
+            ]
+            if not kept:
+                continue
+            blk["items"] = kept
+        cleaned_blocks.append(blk)
+    blocks = cleaned_blocks
+
+    synced_ideas = [
+        it
+        for it in (ideas or [])
+        if isinstance(it, dict)
+        and not _is_dup_alert_restock(
+            str(it.get("title") or ""),
+            str(it.get("idea") or it.get("body") or ""),
+            str(it.get("impact_tag") or it.get("tag") or ""),
+        )
+    ]
     for blk in blocks:
         cand = None
         if blk.get("type") == "idea_list":
@@ -2058,7 +2136,7 @@ def health():
     return {
         "ok": True,
         "service": "struix-insights-api",
-        "version": "3.4.0",
+        "version": "3.5.0",
         "genui_enabled": True,
         "model": GEMINI_MODEL,
         "fallback_model": GEMINI_FALLBACK_MODEL,
