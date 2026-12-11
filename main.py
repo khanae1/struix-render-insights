@@ -12,6 +12,12 @@ from google import genai
 from pydantic import BaseModel
 from supabase import create_client
 
+from weather_utils import (
+    HOT_TEMP_C_THRESHOLD,
+    RAINY_MM_THRESHOLD,
+    fetch_branch_weather,
+)
+
 load_dotenv()
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
@@ -23,18 +29,9 @@ STRUIX_API_SECRET = os.getenv("STRUIX_API_SECRET", "").strip()
 
 PHT_TZ = timezone(timedelta(hours=8))
 CANCELLED_STATUSES = {"cancelled", "canceled", "void", "voided", "refunded"}
-# Mon=0 .. Sun=6 restaurant demand multipliers
-WEEKDAY_MULTIPLIERS = {
-    0: 0.90,  # Mon
-    1: 0.92,  # Tue
-    2: 0.95,  # Wed
-    3: 0.98,  # Thu
-    4: 1.10,  # Fri
-    5: 1.18,  # Sat
-    6: 1.12,  # Sun
-}
+MAX_HISTORY_DAYS = 730
 
-app = FastAPI(title="STRUIX Plain-English Insights API (Render)", version="2.3.0")
+app = FastAPI(title="STRUIX Plain-English Insights API (Render)", version="3.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -49,16 +46,17 @@ PLAIN_ENGLISH_RULES = (
     "Strict writing rules:\n"
     "- Write at a 6th-grade reading level. Anyone on the kitchen or counter team must understand it in 2 seconds.\n"
     "- NEVER use corporate or textbook jargon! BANNED words: 'usage', 'predicted', 'forecasted', 'replenishment', 'velocity', 'trajectory', "
-    "'depletion', 'optimize', 'optimization', 'mitigate', 'leverage', 'utilize', 'discrepancy', 'fluctuation', 'procurement', 'capitalize', 'units'.\n"
+    "'depletion', 'optimize', 'optimization', 'mitigate', 'leverage', 'utilize', 'discrepancy', 'fluctuation', 'procurement', 'capitalize', 'units', 'covariate'.\n"
     "- ALWAYS use whole numbers for dish/order counts (e.g. '24 orders', NEVER '23.5 units').\n"
+    "- When DATA includes upcoming rain/hot days (`branch_weather_next_7d`), historical weather sellers (`weather_product_patterns`), "
+    "or rush hours (`peak_order_hours`), weave the most helpful weather or shift-timing tip naturally into your ideas (never fabricate weather or correlations not present in DATA).\n"
     "- For EVERY low-stock or out-of-stock ingredient, ALWAYS include ALL THREE details from DATA: "
     "(1) exact stock left (`current_stock` + `unit`), (2) exact amount to buy (`recommended_restock_qty` + `unit`), and (3) when it is needed (`needed_by`). "
     "Example: 'Only 4 pcs left — buy at least 16 pcs before Wednesday to cover this week.'\n"
-    "- For EVERY waste alert, ALWAYS give a concrete kitchen action (e.g. '6 Blue Cheese burgers were thrown out — prep 2-3 fewer per shift and check storage times.').\n"
     "- NEVER quote a % spike if `pct_change_vs_28d_avg` is null (small volume); use actual order counts instead (e.g. 'sold 17 this week vs 6 normal').\n"
-    "- NEVER use snake_case tags like 'waste_reduction' or 'save_labor'; always write clean human labels like 'Reduce Waste', 'Save Prep Time', 'Boost Sales'.\n"
-    "- NEVER invent stock numbers, restock quantities, or product names not in DATA.\n"
-    "- NEVER mention 'Gemini', 'AI', or 'model' in any title or label.\n"
+    "- NEVER use snake_case tags like 'waste_reduction' or 'weather_prep'; always write clean human labels like 'Weather Prep', 'Reduce Waste', 'Save Prep Time', 'Boost Sales'.\n"
+    "- NEVER invent stock numbers, restock quantities, weather, or product names not in DATA.\n"
+    "- NEVER mention 'Gemini', 'Chronos', 'AI', or 'model' in any title or label.\n"
 )
 
 
@@ -97,16 +95,17 @@ def _recipe_to_stock_divisor(recipe_unit: str, stock_unit: str, conv_factor=None
     return 1.0
 
 
-def _num(val, default: float = 0.0) -> float:
+def _num(val: Any, default: float = 0.0) -> float:
     try:
         if val is None:
             return default
-        return float(val)
+        f = float(val)
+        return f if math.isfinite(f) else default
     except (TypeError, ValueError):
         return default
 
 
-def _parse_iso_to_pht_date(raw_ts: Any) -> date | None:
+def _parse_iso_to_pht_dt(raw_ts: Any) -> datetime | None:
     if not raw_ts:
         return None
     s = str(raw_ts).strip()
@@ -118,97 +117,119 @@ def _parse_iso_to_pht_date(raw_ts: Any) -> date | None:
         dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(PHT_TZ).date()
+        return dt.astimezone(PHT_TZ)
     except Exception:
         try:
-            return date.fromisoformat(s[:10])
+            d = date.fromisoformat(s[:10])
+            return datetime(d.year, d.month, d.day, 12, 0, tzinfo=PHT_TZ)
         except Exception:
             return None
 
 
-def _extract_tx_items(raw_items: Any) -> list[dict]:
-    if raw_items is None:
-        return []
-    if isinstance(raw_items, str):
+def _hour_label(hour: int) -> str:
+    h = hour % 24
+    suffix = "AM" if h < 12 else "PM"
+    h12 = 12 if h % 12 == 0 else h % 12
+    return f"{h12} {suffix}"
+
+
+def _daypart_name(hour: int) -> str:
+    if 6 <= hour < 11:
+        return "Morning (6-11 AM)"
+    if 11 <= hour < 14:
+        return "Lunch (11 AM-2 PM)"
+    if 14 <= hour < 18:
+        return "Afternoon (2-6 PM)"
+    if 18 <= hour < 22:
+        return "Dinner (6-10 PM)"
+    return "Late Night (10 PM-6 AM)"
+
+
+def _load_company_branches(sb, company_id: str) -> list[dict]:
+    for cols in (
+        "id, branch_name, location, latitude, longitude, timezone, inventory_type",
+        "id, branch_name, location, latitude, longitude, inventory_type",
+        "id, branch_name, location, inventory_type",
+    ):
         try:
-            raw_items = json.loads(raw_items)
+            return (
+                sb.table("branches")
+                .select(cols)
+                .eq("company_id", company_id)
+                .eq("is_active", True)
+                .execute()
+                .data
+                or []
+            )
         except Exception:
-            return []
-    if isinstance(raw_items, list):
-        return [x for x in raw_items if isinstance(x, dict)]
+            continue
     return []
 
 
-def _batched(rows: list[dict], size: int = 400):
-    for i in range(0, len(rows), size):
-        yield rows[i : i + size]
-
-
-def _sync_daily_product_sales(
+def _load_sales_and_hours(
     sb,
     branch_ids: list[str],
-    products: list[dict],
     pht_today: date,
-    since_28d: date,
-    now_utc: datetime,
-) -> tuple[list[dict], int, str | None]:
+) -> tuple[list[dict], list[dict], dict[str, Any], int]:
     """
-    Aggregates completed POS `transactions` from the past 28 days (PHT) into
-    `ai_daily_product_sales` and returns the merged 28-day sales rows.
+    Loads historical daily product sales (capped at MAX_HISTORY_DAYS) merged with
+    live completed `transactions` + `transaction_items`, plus hourly/daypart order peaks.
     """
-    prod_name_by_id: dict[str, str] = {}
-    prod_id_by_branch_name: dict[tuple[str, str], str] = {}
-    for p in products:
-        pid = str(p.get("id") or "").strip()
-        bid = str(p.get("branch_id") or "").strip()
-        pname = str(p.get("name") or "").strip()
-        if pid:
-            prod_name_by_id[pid] = pname or "Menu Item"
-        if bid and pname and pid:
-            prod_id_by_branch_name[(bid, pname.lower())] = pid
+    min_date = pht_today - timedelta(days=MAX_HISTORY_DAYS)
+    min_iso = min_date.isoformat()
+    today_iso = pht_today.isoformat()
+    since_28d_iso = (pht_today - timedelta(days=27)).isoformat()
 
-    # 1. Read existing ai_daily_product_sales rows (so any historical/seeded rows remain intact)
     existing_map: dict[tuple[str, str, str], dict] = {}
-    try:
-        existing_rows = (
-            sb.table("ai_daily_product_sales")
-            .select("branch_id, product_id, sale_date, units_sold")
-            .in_("branch_id", branch_ids)
-            .gte("sale_date", since_28d.isoformat())
-            .lte("sale_date", pht_today.isoformat())
-            .limit(10000)
-            .execute()
-            .data
-            or []
-        )
-        for r in existing_rows:
-            bid = str(r.get("branch_id") or "").strip()
-            pid = str(r.get("product_id") or "").strip()
-            sdate = str(r.get("sale_date") or "")[:10]
-            if bid and pid and sdate:
-                existing_map[(bid, pid, sdate)] = {
-                    "branch_id": bid,
-                    "product_id": pid,
-                    "sale_date": sdate,
-                    "units_sold": _num(r.get("units_sold")),
-                }
-    except Exception as exc:
-        print(f"[STRUIX AI] Existing ai_daily_product_sales read warning: {exc}")
-
-    # 2. Aggregate live completed transactions + transaction_items from the last 29 days UTC (covers full 28d PHT window)
-    live_totals: dict[tuple[str, str, str], float] = defaultdict(float)
-    since_utc_iso = (now_utc - timedelta(days=29)).isoformat()
-    tx_meta: dict[str, tuple[str, str]] = {}
-
     try:
         offset = 0
         page_size = 1000
-        while offset < 10000:
+        while offset < 50000:
+            rows = (
+                sb.table("ai_daily_product_sales")
+                .select("branch_id, product_id, sale_date, units_sold")
+                .in_("branch_id", branch_ids)
+                .gte("sale_date", min_iso)
+                .lte("sale_date", today_iso)
+                .range(offset, offset + page_size - 1)
+                .execute()
+                .data
+                or []
+            )
+            if not rows:
+                break
+            for r in rows:
+                bid = str(r.get("branch_id") or "").strip()
+                pid = str(r.get("product_id") or "").strip()
+                sdate = str(r.get("sale_date") or "")[:10]
+                if bid and pid and sdate:
+                    existing_map[(bid, pid, sdate)] = {
+                        "branch_id": bid,
+                        "product_id": pid,
+                        "sale_date": sdate,
+                        "units_sold": _num(r.get("units_sold")),
+                    }
+            if len(rows) < page_size:
+                break
+            offset += page_size
+    except Exception as exc:
+        print(f"[STRUIX AI] Existing ai_daily_product_sales read warning: {exc}")
+
+    live_totals: dict[tuple[str, str, str], float] = defaultdict(float)
+    hour_counts: dict[int, int] = defaultdict(int)
+    daypart_counts: dict[str, int] = defaultdict(int)
+    tx_meta: dict[str, tuple[str, str]] = {}
+
+    min_utc_iso = datetime(min_date.year, min_date.month, min_date.day, tzinfo=timezone.utc).isoformat()
+    try:
+        offset = 0
+        page_size = 1000
+        while offset < 50000:
             batch = (
                 sb.table("transactions")
                 .select("id, branch_id, created_at, status")
                 .in_("branch_id", branch_ids)
-                .gte("created_at", since_utc_iso)
+                .gte("created_at", min_utc_iso)
                 .range(offset, offset + page_size - 1)
                 .execute()
                 .data
@@ -222,19 +243,22 @@ def _sync_daily_product_sales(
                     continue
                 tid = str(tx.get("id") or "").strip()
                 bid = str(tx.get("branch_id") or "").strip()
-                if not tid or not bid:
+                dt_pht = _parse_iso_to_pht_dt(tx.get("created_at"))
+                if not tid or not bid or dt_pht is None:
                     continue
-                sale_day = _parse_iso_to_pht_date(tx.get("created_at"))
-                if sale_day is None or sale_day < since_28d or sale_day > pht_today:
+                sdate_obj = dt_pht.date()
+                if sdate_obj < min_date or sdate_obj > pht_today:
                     continue
-                tx_meta[tid] = (bid, sale_day.isoformat())
+                tx_meta[tid] = (bid, sdate_obj.isoformat())
+                hour_counts[dt_pht.hour] += 1
+                daypart_counts[_daypart_name(dt_pht.hour)] += 1
             if len(batch) < page_size:
                 break
             offset += page_size
 
         tx_ids = list(tx_meta.keys())
         for i in range(0, len(tx_ids), 250):
-            slice_ids = tx_ids[i:i + 250]
+            slice_ids = tx_ids[i : i + 250]
             item_rows = (
                 sb.table("transaction_items")
                 .select("transaction_id, product_id, quantity")
@@ -246,184 +270,251 @@ def _sync_daily_product_sales(
             for item in item_rows:
                 tid = str(item.get("transaction_id") or "").strip()
                 meta = tx_meta.get(tid)
-                if not meta:
-                    continue
-                bid, sdate = meta
                 pid = str(item.get("product_id") or "").strip()
-                if not pid:
+                if not meta or not pid:
                     continue
                 qty = _num(item.get("quantity"), 1.0)
                 if qty <= 0:
                     continue
-                live_totals[(bid, pid, sdate)] += qty
+                live_totals[(meta[0], pid, meta[1])] += qty
     except Exception as exc:
         print(f"[STRUIX AI] Live transactions read warning: {exc}")
 
-    # 3. Merge live transaction totals into in-memory 28d sales (ai_daily_product_sales is a read-only GROUP BY view)
     for key, qty in live_totals.items():
-        bid, pid, sdate = key
+        prev = existing_map.get(key, {}).get("units_sold", 0.0)
         existing_map[key] = {
-            "branch_id": bid,
-            "product_id": pid,
-            "sale_date": sdate,
-            "units_sold": round(qty, 2),
+            "branch_id": key[0],
+            "product_id": key[1],
+            "sale_date": key[2],
+            "units_sold": round(max(prev, qty), 2),
         }
 
-    merged_rows = list(existing_map.values())
-    return merged_rows, len(merged_rows), None
+    history_rows = list(existing_map.values())
+    sales_28d = [r for r in history_rows if str(r.get("sale_date") or "")[:10] >= since_28d_iso]
+
+    total_tx = sum(hour_counts.values())
+    peak_info: dict[str, Any] = {}
+    if total_tx >= 5:
+        top_hours = sorted(hour_counts.items(), key=lambda kv: -kv[1])[:3]
+        peak_info = {
+            "total_completed_orders_analyzed": total_tx,
+            "busiest_hours": [f"{_hour_label(h)} ({cnt} orders)" for h, cnt in top_hours],
+            "daypart_share_pct": {
+                dp: round((cnt / total_tx) * 100.0)
+                for dp, cnt in sorted(daypart_counts.items(), key=lambda kv: -kv[1])
+            },
+        }
+
+    return history_rows, sales_28d, peak_info, len(history_rows)
 
 
-def _generate_and_save_forecasts(
+def _read_saved_chronos_forecasts(
     sb,
-    company_id: str,
     branch_ids: list[str],
-    products: list[dict],
-    sales_28d: list[dict],
     pht_today: date,
-    now_utc: datetime,
-) -> tuple[int, float, str | None]:
+) -> tuple[dict[str, float], float, str | None, int]:
     """
-    Computes next-7-day (today .. today+7d) per-product demand forecasts using
-    recency-weighted 7d/28d velocity + weekday seasonality and writes to `ai_forecasts`.
+    Read pre-computed Amazon Chronos forecasts from Supabase `ai_forecasts`.
+    Never overwrites `ai_forecasts` with rule-based math.
+    Returns (next7_units_by_product_id, total_next7_orders, method_name, row_count).
     """
-    since_7d_iso = (pht_today - timedelta(days=6)).isoformat()
+    today_iso = pht_today.isoformat()
+    tomorrow_iso = (pht_today + timedelta(days=1)).isoformat()
+    end_7d_iso = (pht_today + timedelta(days=7)).isoformat()
 
-    # Aggregate 7d, 28d, and weekday averages per (branch_id, product_id)
-    units_7d: dict[tuple[str, str], float] = defaultdict(float)
-    units_28d: dict[tuple[str, str], float] = defaultdict(float)
-    wd_totals: dict[tuple[str, str, int], float] = defaultdict(float)
-    wd_days_seen: dict[int, set[str]] = defaultdict(set)
+    try:
+        rows = (
+            sb.table("ai_forecasts")
+            .select("branch_id, product_id, forecast_date, units_p50, method, generated_at")
+            .in_("branch_id", branch_ids)
+            .gte("forecast_date", today_iso)
+            .lte("forecast_date", end_7d_iso)
+            .limit(10000)
+            .execute()
+            .data
+            or []
+        )
+    except Exception as exc:
+        print(f"[STRUIX AI] ai_forecasts read warning: {exc}")
+        return {}, 0.0, None, 0
 
-    for s in sales_28d:
-        bid = str(s.get("branch_id") or "").strip()
-        pid = str(s.get("product_id") or "").strip()
-        sdate_str = str(s.get("sale_date") or "")[:10]
-        if not bid or not pid or not sdate_str:
+    by_product: dict[str, float] = defaultdict(float)
+    total_next7 = 0.0
+    method_counts: dict[str, int] = defaultdict(int)
+
+    for r in rows:
+        pid = str(r.get("product_id") or "").strip()
+        fdate = str(r.get("forecast_date") or "")[:10]
+        p50 = max(0.0, _num(r.get("units_p50")))
+        m = str(r.get("method") or "").strip()
+        if m:
+            method_counts[m] += 1
+        # Sum strictly the next 7 upcoming days (tomorrow .. +7d)
+        if fdate >= tomorrow_iso:
+            total_next7 += p50
+            if pid:
+                by_product[pid] += p50
+
+    primary_method = max(method_counts.items(), key=lambda kv: kv[1])[0] if method_counts else None
+    return dict(by_product), round(total_next7, 1), primary_method, len(rows)
+
+
+def _analyze_branch_weather_patterns(
+    branches: list[dict],
+    history_rows: list[dict],
+    prod_name_by_id: dict[str, str],
+    pht_today: date,
+) -> tuple[list[dict], list[dict], int]:
+    """
+    Fetch Open-Meteo historical + next-7-day weather for branches with coordinates
+    and compute observed rainy-vs-dry and hot-vs-mild product shifts across full history.
+    """
+    branch_dates: dict[str, list[date]] = defaultdict(list)
+    sales_lookup: dict[tuple[str, str, str], float] = defaultdict(float)
+    branch_products: dict[str, set[str]] = defaultdict(set)
+
+    for r in history_rows:
+        bid = str(r.get("branch_id") or "")
+        pid = str(r.get("product_id") or "")
+        sdate = str(r.get("sale_date") or "")[:10]
+        u = _num(r.get("units_sold"))
+        if not bid or not pid or not sdate or u <= 0:
             continue
-        u = _num(s.get("units_sold"))
-        if u <= 0:
-            continue
-        key = (bid, pid)
-        units_28d[key] += u
-        if sdate_str >= since_7d_iso:
-            units_7d[key] += u
         try:
-            wd = date.fromisoformat(sdate_str).weekday()
-            wd_totals[(bid, pid, wd)] += u
-            wd_days_seen[wd].add(sdate_str)
-        except Exception:
-            pass
-
-    active_prod_keys = set()
-    for p in products:
-        if p.get("is_deleted") is True:
+            branch_dates[bid].append(date.fromisoformat(sdate))
+        except ValueError:
             continue
-        bid = str(p.get("branch_id") or "").strip()
-        pid = str(p.get("id") or "").strip()
-        if bid and pid:
-            active_prod_keys.add((bid, pid))
+        sales_lookup[(bid, pid, sdate)] += u
+        branch_products[bid].add(pid)
 
-    # Include any product that had sales in the last 28d (or active products with sales)
-    candidate_keys = sorted(set(units_28d.keys()) | (active_prod_keys & set(units_7d.keys())))
+    forecast_end = pht_today + timedelta(days=7)
+    yesterday = pht_today - timedelta(days=1)
+    upcoming_summaries: list[dict] = []
+    patterns: list[dict] = []
+    linked_count = 0
 
-    forecast_rows: list[dict] = []
-    total_next7_p50 = 0.0
-    gen_iso = now_utc.isoformat()
-
-    for bid, pid in candidate_keys:
-        u7 = units_7d.get((bid, pid), 0.0)
-        u28 = units_28d.get((bid, pid), 0.0)
-        avg7 = u7 / 7.0
-        avg28 = u28 / 28.0
-        base_daily = (0.65 * avg7) + (0.35 * avg28) if u7 > 0 else (0.85 * avg28)
-        if base_daily <= 0.01:
+    for b in branches:
+        bid = str(b.get("id") or "")
+        bname = str(b.get("branch_name") or "Branch").strip()
+        lat = b.get("latitude")
+        lon = b.get("longitude")
+        tz_name = str(b.get("timezone") or "Asia/Manila")
+        if lat is None or lon is None:
             continue
 
-        # Generate today (offset 0) through +7 days (offset 7)
+        earliest = min(branch_dates[bid]) if branch_dates[bid] else (pht_today - timedelta(days=14))
+        weather_by_day, has_weather, _ = fetch_branch_weather(
+            latitude=lat,
+            longitude=lon,
+            start_date=earliest,
+            end_date=forecast_end,
+            today=pht_today,
+            tz_name=tz_name,
+            timeout=12,
+        )
+        if not has_weather:
+            continue
+
+        linked_count += 1
+        next_days = []
+        rainy_upcoming = 0
+        hot_upcoming = 0
         for offset in range(0, 8):
-            fdate = pht_today + timedelta(days=offset)
-            wd = fdate.weekday()
-            default_mult = WEEKDAY_MULTIPLIERS.get(wd, 1.0)
-
-            # Blend product's observed weekday ratio (if >=2 occurrences) with restaurant prior
-            seen_cnt = max(1, len(wd_days_seen.get(wd, set())))
-            if seen_cnt >= 2 and avg28 > 0:
-                obs_wd_avg = wd_totals.get((bid, pid, wd), 0.0) / float(seen_cnt)
-                obs_mult = max(0.6, min(1.5, obs_wd_avg / avg28))
-                mult = (0.5 * obs_mult) + (0.5 * default_mult)
-            else:
-                mult = default_mult
-
-            p50 = round(max(0.1, base_daily * mult), 2)
-            p10 = round(max(0.0, p50 * 0.72), 2)
-            p90 = round(p50 * 1.32, 2)
-
-            if offset >= 1:
-                total_next7_p50 += p50
-
-            forecast_rows.append(
+            d = pht_today + timedelta(days=offset)
+            iso = d.isoformat()
+            w = weather_by_day.get(iso)
+            if not w:
+                continue
+            rain_mm = round(max(w["precipitation_sum"], w["rain_sum"]), 1)
+            if offset >= 1 and rain_mm >= RAINY_MM_THRESHOLD:
+                rainy_upcoming += 1
+            if offset >= 1 and w["temperature_2m_max"] >= HOT_TEMP_C_THRESHOLD:
+                hot_upcoming += 1
+            next_days.append(
                 {
-                    "company_id": company_id,
-                    "branch_id": bid,
-                    "product_id": pid,
-                    "forecast_date": fdate.isoformat(),
-                    "units_p50": p50,
-                    "units_p10": p10,
-                    "units_p90": p90,
-                    "method": "weighted_weekday_ma28",
-                    "generated_at": gen_iso,
+                    "date": iso,
+                    "day": "Today" if offset == 0 else d.strftime("%a"),
+                    "condition": w["label"],
+                    "high_c": round(w["temperature_2m_max"]),
+                    "low_c": round(w["temperature_2m_min"]),
+                    "rain_mm": rain_mm,
                 }
             )
 
-    if not forecast_rows:
-        return 0, 0.0, None
+        upcoming_summaries.append(
+            {
+                "branch": bname,
+                "rainy_days_next_7d": rainy_upcoming,
+                "hot_days_next_7d": hot_upcoming,
+                "daily": next_days,
+            }
+        )
 
-    end_7d_iso = (pht_today + timedelta(days=7)).isoformat()
-    today_iso = pht_today.isoformat()
-    saved_count = 0
-    forecast_error = None
+        # Compare product daily averages across actual historical calendar days by climate
+        if not branch_dates[bid] or earliest > yesterday:
+            continue
+        rainy_days: list[str] = []
+        dry_days: list[str] = []
+        hot_days: list[str] = []
+        mild_days: list[str] = []
 
-    try:
-        for chunk in _batched(forecast_rows, 400):
-            sb.table("ai_forecasts").upsert(
-                chunk,
-                on_conflict="branch_id,product_id,forecast_date",
-            ).execute()
-        saved_count = len(forecast_rows)
-    except Exception as exc:
-        # Fallback 1: delete window + insert full columns
-        try:
-            sb.table("ai_forecasts").delete().in_("branch_id", branch_ids).gte(
-                "forecast_date", today_iso
-            ).lte("forecast_date", end_7d_iso).execute()
-            for chunk in _batched(forecast_rows, 400):
-                sb.table("ai_forecasts").insert(chunk).execute()
-            saved_count = len(forecast_rows)
-        except Exception as exc2:
-            # Fallback 2: minimal required columns if p10/p90/generated_at differ
-            try:
-                minimal_rows = [
-                    {
-                        "company_id": r["company_id"],
-                        "branch_id": r["branch_id"],
-                        "product_id": r["product_id"],
-                        "forecast_date": r["forecast_date"],
-                        "units_p50": r["units_p50"],
-                        "method": r["method"],
-                    }
-                    for r in forecast_rows
-                ]
-                sb.table("ai_forecasts").delete().in_("branch_id", branch_ids).gte(
-                    "forecast_date", today_iso
-                ).lte("forecast_date", end_7d_iso).execute()
-                for chunk in _batched(minimal_rows, 400):
-                    sb.table("ai_forecasts").insert(chunk).execute()
-                saved_count = len(minimal_rows)
-            except Exception as exc3:
-                forecast_error = f"{exc} | delete+insert: {exc2} | minimal: {exc3}"
-                print(f"[STRUIX AI] Failed saving ai_forecasts: {forecast_error}")
+        cur = earliest
+        while cur <= yesterday:
+            iso = cur.isoformat()
+            w = weather_by_day.get(iso)
+            if w:
+                if max(w["precipitation_sum"], w["rain_sum"]) >= RAINY_MM_THRESHOLD:
+                    rainy_days.append(iso)
+                else:
+                    dry_days.append(iso)
+                if w["temperature_2m_max"] >= HOT_TEMP_C_THRESHOLD:
+                    hot_days.append(iso)
+                else:
+                    mild_days.append(iso)
+            cur += timedelta(days=1)
 
-    return saved_count, round(total_next7_p50, 1), forecast_error
+        for pid in branch_products[bid]:
+            pname = prod_name_by_id.get(pid)
+            if not pname:
+                continue
+            if len(rainy_days) >= 3 and len(dry_days) >= 3:
+                r_avg = sum(sales_lookup.get((bid, pid, d), 0.0) for d in rainy_days) / len(rainy_days)
+                d_avg = sum(sales_lookup.get((bid, pid, d), 0.0) for d in dry_days) / len(dry_days)
+                diff = r_avg - d_avg
+                base = max(r_avg, d_avg)
+                if base >= 0.8 and abs(diff) / base >= 0.25:
+                    patterns.append(
+                        {
+                            "branch": bname,
+                            "product": pname,
+                            "climate_edge": "higher on rainy days" if diff > 0 else "higher on dry days",
+                            "rainy_avg_per_day": round(r_avg, 1),
+                            "dry_avg_per_day": round(d_avg, 1),
+                            "sample_days": f"{len(rainy_days)} rainy, {len(dry_days)} dry",
+                            "_score": abs(diff),
+                        }
+                    )
+            if len(hot_days) >= 3 and len(mild_days) >= 3:
+                h_avg = sum(sales_lookup.get((bid, pid, d), 0.0) for d in hot_days) / len(hot_days)
+                m_avg = sum(sales_lookup.get((bid, pid, d), 0.0) for d in mild_days) / len(mild_days)
+                diff = h_avg - m_avg
+                base = max(h_avg, m_avg)
+                if base >= 0.8 and abs(diff) / base >= 0.25:
+                    patterns.append(
+                        {
+                            "branch": bname,
+                            "product": pname,
+                            "climate_edge": "higher on hot days (33C+)" if diff > 0 else "higher on cooler days",
+                            "hot_avg_per_day": round(h_avg, 1),
+                            "cooler_avg_per_day": round(m_avg, 1),
+                            "sample_days": f"{len(hot_days)} hot, {len(mild_days)} cooler",
+                            "_score": abs(diff),
+                        }
+                    )
+
+    patterns.sort(key=lambda x: -x["_score"])
+    cleaned_patterns = [{k: v for k, v in p.items() if k != "_score"} for p in patterns[:10]]
+    return upcoming_summaries, cleaned_patterns, linked_count
 
 
 def _build_fallback_ai_brief(
@@ -431,7 +522,7 @@ def _build_fallback_ai_brief(
     ingredient_estimates: list[dict],
     total_next7_orders: float,
 ) -> dict:
-    """Plain-English deterministic brief if Gemini API is unavailable."""
+    """Plain-English fallback brief if Gemini API is unreachable."""
     top = product_facts[0] if product_facts else None
     out_items = [x for x in ingredient_estimates if x.get("status") == "out_of_stock"]
     low_items = [x for x in ingredient_estimates if x.get("status") == "low_stock"]
@@ -444,10 +535,8 @@ def _build_fallback_ai_brief(
         headline = f"{len(low_items)} ingredient(s) are running low — plan a restock soon."
     elif top and top.get("product"):
         status = "opportunity"
-        headline = (
-            f"{top['product']} led your menu with {int(round(top.get('last7_units', 0)))} orders "
-            f"this week (~{int(round(total_next7_orders))} orders expected next 7 days)."
-        )
+        exp_txt = f" (~{int(round(total_next7_orders))} orders expected next 7 days)" if total_next7_orders > 0 else ""
+        headline = f"{top['product']} led your menu with {int(round(top.get('last7_units', 0)))} orders this week{exp_txt}."
     else:
         status = "stable"
         headline = "Operations are steady today with no urgent stock alerts."
@@ -473,7 +562,7 @@ def _build_fallback_ai_brief(
         ideas.append(
             {
                 "title": f"Prep ahead for {top['product']}",
-                "idea": f"{top['product']} was your top seller with {int(round(top.get('last7_units', 0)))} orders in the past 7 days. Keep extra prep ready for Friday–Sunday rush.",
+                "idea": f"{top['product']} led sales with {int(round(top.get('last7_units', 0)))} orders over the past 7 days. Keep extra prep ready ahead of your busiest hours.",
                 "impact_tag": "Boost Sales",
             }
         )
@@ -529,15 +618,7 @@ def _call_gemini_with_fallback(prompt: str) -> tuple[dict | None, str | None, st
 
 
 def _run_company_insights(sb, company_id: str) -> dict:
-    branches = (
-        sb.table("branches")
-        .select("id, branch_name, location, inventory_type")
-        .eq("company_id", company_id)
-        .eq("is_active", True)
-        .execute()
-        .data
-        or []
-    )
+    branches = _load_company_branches(sb, company_id)
     if not branches:
         return {"status": "no_branches", "company_id": company_id}
 
@@ -553,7 +634,6 @@ def _run_company_insights(sb, company_id: str) -> dict:
     pht_today = pht_now.date()
     as_of_date = pht_today.isoformat()
     since_7d_iso = (pht_today - timedelta(days=6)).isoformat()
-    since_28d = pht_today - timedelta(days=27)
 
     ingredients = (
         sb.table("ingredients")
@@ -572,26 +652,28 @@ def _run_company_insights(sb, company_id: str) -> dict:
         or []
     )
     prod_ids = [p["id"] for p in products if p.get("id")]
+    prod_name_by_id = {str(p["id"]): str(p.get("name") or "Menu Item") for p in products if p.get("id")}
 
-    # Step 1: Sync live POS transactions -> ai_daily_product_sales (past 28d PHT)
-    sales_28d, sales_rows_synced, sales_sync_error = _sync_daily_product_sales(
+    # Step 1: Load historical POS sales + hourly/daypart peaks
+    history_sales, sales_28d, peak_hours, sales_rows_read = _load_sales_and_hours(
         sb=sb,
         branch_ids=branch_ids,
-        products=products,
         pht_today=pht_today,
-        since_28d=since_28d,
-        now_utc=now_utc,
     )
 
-    # Step 2: Generate & persist next-7-day demand forecasts -> ai_forecasts
-    forecast_rows_saved, total_next7_orders, forecast_error = _generate_and_save_forecasts(
+    # Step 2: Read pre-computed Amazon Chronos forecasts saved in `ai_forecasts`
+    fc_next7_by_pid, total_next7_orders, forecast_method, forecast_rows_read = _read_saved_chronos_forecasts(
         sb=sb,
-        company_id=company_id,
         branch_ids=branch_ids,
-        products=products,
-        sales_28d=sales_28d,
         pht_today=pht_today,
-        now_utc=now_utc,
+    )
+
+    # Step 3: Fetch Open-Meteo weather (next 7d forecast + observed historical rainy/hot product shifts)
+    upcoming_weather, weather_patterns, weather_branches_linked = _analyze_branch_weather_patterns(
+        branches=branches,
+        history_rows=history_sales,
+        prod_name_by_id=prod_name_by_id,
+        pht_today=pht_today,
     )
 
     recipes = []
@@ -610,7 +692,6 @@ def _run_company_insights(sb, company_id: str) -> dict:
 
     recipe_pids = {str(r["product_id"]) for r in recipes if r.get("product_id")}
 
-    # Aggregate 7-day and 28-day units per product
     units_7d = defaultdict(float)
     units_28d = defaultdict(float)
     for s in sales_28d:
@@ -622,8 +703,6 @@ def _run_company_insights(sb, company_id: str) -> dict:
         if str(s.get("sale_date") or "")[:10] >= since_7d_iso:
             units_7d[pid] += u
 
-    # Product trends using 28-day weekly baseline (suppressing % spikes when baseline < 10/week)
-    # In Advance Inventory branches, ignore products.current_stock for ALL non-Commercialized products!
     product_facts = []
     for p in products:
         if p.get("is_deleted") is True:
@@ -640,29 +719,34 @@ def _run_company_insights(sb, company_id: str) -> dict:
 
         l7 = round(units_7d.get(pid, 0.0), 1)
         avg_wk_28 = round(units_28d.get(pid, 0.0) / 4.0, 1)
+        exp7 = round(fc_next7_by_pid.get(pid, 0.0), 1) if pid in fc_next7_by_pid else None
         pct_vs_28d = round(((l7 - avg_wk_28) / avg_wk_28) * 100.0, 1) if avg_wk_28 >= 10.0 else None
 
-        if l7 > 0 or avg_wk_28 > 0 or (cur_stk is not None and cur_stk <= _num(p.get("low_stock_threshold"))):
+        if l7 > 0 or avg_wk_28 > 0 or (exp7 and exp7 > 0) or (cur_stk is not None and cur_stk <= _num(p.get("low_stock_threshold"))):
             product_facts.append(
                 {
                     "product": p.get("name"),
                     "current_stock": cur_stk,
-                    "last7_units": l7,
-                    "avg_weekly_28d_units": avg_wk_28,
+                    "last7_units": int(round(l7)),
+                    "avg_weekly_28d_units": int(round(avg_wk_28)),
+                    "expected_next_7d_orders": int(round(exp7)) if exp7 is not None else None,
                     "pct_change_vs_28d_avg": pct_vs_28d,
                 }
             )
 
-    product_facts.sort(key=lambda x: -x["last7_units"])
+    product_facts.sort(key=lambda x: (-(x["expected_next_7d_orders"] or 0), -x["last7_units"]))
 
-    # Exact 7-day ingredient usage from recipes * max(last7, avg_weekly_28d)
+    # 7-day ingredient need anchored on Chronos next-7d forecast when available
     usage_7d_by_ing = defaultdict(float)
     for r in recipes:
         pid = str(r.get("product_id") or "")
         iid = str(r.get("ingredient_id") or "")
         qty_per_dish = _num(r.get("quantity"))
         if pid and iid and qty_per_dish > 0:
-            weekly_orders = max(units_7d.get(pid, 0.0), units_28d.get(pid, 0.0) / 4.0)
+            if pid in fc_next7_by_pid and fc_next7_by_pid[pid] > 0:
+                weekly_orders = fc_next7_by_pid[pid]
+            else:
+                weekly_orders = max(units_7d.get(pid, 0.0), units_28d.get(pid, 0.0) / 4.0)
             usage_7d_by_ing[iid] += weekly_orders * qty_per_dish
 
     ingredient_estimates = []
@@ -718,6 +802,9 @@ def _run_company_insights(sb, company_id: str) -> dict:
         "as_of": as_of_date,
         "branches": [b.get("branch_name") for b in branches],
         "expected_next_7d_total_orders": int(round(total_next7_orders)),
+        "branch_weather_next_7d": upcoming_weather,
+        "weather_product_patterns": weather_patterns,
+        "peak_order_hours": peak_hours,
         "ingredient_restock_estimates": ingredient_estimates[:15],
         "product_trends": product_facts[:18],
     }
@@ -745,18 +832,18 @@ def _run_company_insights(sb, company_id: str) -> dict:
     ideas = ai.get("strategic_ideas") if isinstance(ai.get("strategic_ideas"), list) else []
     recs = ai.get("recommendations") if isinstance(ai.get("recommendations"), list) else []
 
-    # Build Flutter's exact `ui_plan.blocks` schema (`hero_brief`, `alert_list`, `idea_list`)
     out_cnt = sum(1 for x in ingredient_estimates if x.get("status") == "out_of_stock")
     low_cnt = sum(1 for x in ingredient_estimates if x.get("status") == "low_stock")
-    top_prod = product_facts[0] if product_facts else None
+    top_by_7d = sorted(product_facts, key=lambda x: -x["last7_units"])
+    top_prod = top_by_7d[0] if top_by_7d else None
     total_last7 = sum(x.get("last7_units", 0) for x in product_facts)
 
     hero_metrics = []
-    if top_prod and top_prod.get("product"):
+    if top_prod and top_prod.get("product") and top_prod.get("last7_units", 0) > 0:
         hero_metrics.append(
             {
                 "label": "Top Seller (7d)",
-                "value": f"{top_prod['product']} ({int(round(top_prod.get('last7_units', 0)))} orders)",
+                "value": f"{top_prod['product']} ({int(round(top_prod['last7_units']))} orders)",
                 "tone": "accent",
             }
         )
@@ -848,6 +935,10 @@ def _run_company_insights(sb, company_id: str) -> dict:
         "strategic_ideas": ideas,
         "recommendations": recs,
         "model_used": used_model,
+        "forecast_method": forecast_method,
+        "weather_next_7d": upcoming_weather,
+        "weather_product_patterns": weather_patterns,
+        "peak_order_hours": peak_hours,
         "ui_plan": {"blocks": blocks},
     }
 
@@ -886,10 +977,11 @@ def _run_company_insights(sb, company_id: str) -> dict:
         "source": source,
         "model_used": used_model,
         "ai_error": ai_error,
-        "sales_rows_synced": sales_rows_synced,
-        "sales_sync_error": sales_sync_error,
-        "forecast_rows_saved": forecast_rows_saved,
-        "forecast_error": forecast_error,
+        "sales_rows_read": sales_rows_read,
+        "forecast_method": forecast_method,
+        "forecast_rows_read": forecast_rows_read,
+        "weather_branches_linked": weather_branches_linked,
+        "weather_patterns_found": len(weather_patterns),
         "expected_next_7d_orders": int(round(total_next7_orders)),
         "saved_table": saved_table,
         "save_error": save_error,
@@ -902,7 +994,7 @@ def health():
     return {
         "ok": True,
         "service": "struix-insights-api",
-        "version": "2.3.0",
+        "version": "3.0.0",
         "model": GEMINI_MODEL,
         "fallback_model": GEMINI_FALLBACK_MODEL,
     }

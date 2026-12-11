@@ -5,13 +5,65 @@ on:
     # 22:00 UTC = 6:00 AM PHT (UTC+8) every day
     - cron: '0 22 * * *'
   workflow_dispatch:
+    inputs:
+      chronos_model:
+        description: 'Amazon Chronos checkpoint to run'
+        required: false
+        default: 'amazon/chronos-3-mini'
+        type: choice
+        options:
+          - amazon/chronos-3-mini
+          - amazon/chronos-3-tiny
+          - amazon/chronos-2
+          - autogluon/chronos-2-small
 
 jobs:
   run-daily-insights:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
-      - name: Wake Render service (free-tier cold start)
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-chronos-${{ hashFiles('requirements-forecast.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-chronos-
+
+      - name: Cache Hugging Face Chronos weights
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: ${{ runner.os }}-hf-${{ inputs.chronos_model || 'amazon/chronos-3-mini' }}
+          restore-keys: |
+            ${{ runner.os }}-hf-
+
+      - name: Install Chronos forecasting dependencies (CPU)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-forecast.txt
+
+      - name: Run Amazon Chronos + Open-Meteo Weather 7-day forecast
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          CHRONOS_MODEL_ID: ${{ inputs.chronos_model || 'amazon/chronos-3-mini' }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_ROLE_KEY" ]; then
+            echo "ERROR: Add SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in GitHub Repo -> Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          python forecast.py
+
+      - name: Wake Render insights API (free-tier cold start)
         env:
           RENDER_INSIGHTS_URL: ${{ secrets.RENDER_INSIGHTS_URL }}
         run: |
@@ -33,7 +85,7 @@ jobs:
           echo "Render service did not wake up in time."
           exit 1
 
-      - name: Run daily sales sync, 7-day forecasts & AI brief for all companies
+      - name: Generate daily Gemini business brief from Chronos forecasts & weather
         env:
           RENDER_INSIGHTS_URL: ${{ secrets.RENDER_INSIGHTS_URL }}
           STRUIX_API_SECRET: ${{ secrets.STRUIX_API_SECRET }}

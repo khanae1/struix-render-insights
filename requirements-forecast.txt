@@ -1,0 +1,7 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch>=2.3.0
+chronos-forecasting>=3.0.0
+pandas[pyarrow]>=2.2.0
+numpy>=1.26.0
+supabase>=2.10.0
+python-dotenv>=1.0.1
