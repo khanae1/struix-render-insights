@@ -17,8 +17,8 @@ load_dotenv()
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
-GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash-lite").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash").strip()
 STRUIX_API_SECRET = os.getenv("STRUIX_API_SECRET", "").strip()
 
 PHT_TZ = timezone(timedelta(hours=8))
@@ -172,7 +172,7 @@ def _sync_daily_product_sales(
     try:
         existing_rows = (
             sb.table("ai_daily_product_sales")
-            .select("branch_id, product_id, product_name, sale_date, units_sold")
+            .select("branch_id, product_id, sale_date, units_sold")
             .in_("branch_id", branch_ids)
             .gte("sale_date", since_28d.isoformat())
             .lte("sale_date", pht_today.isoformat())
@@ -189,17 +189,16 @@ def _sync_daily_product_sales(
                 existing_map[(bid, pid, sdate)] = {
                     "branch_id": bid,
                     "product_id": pid,
-                    "product_name": str(r.get("product_name") or prod_name_by_id.get(pid, "Menu Item")),
                     "sale_date": sdate,
                     "units_sold": _num(r.get("units_sold")),
                 }
     except Exception as exc:
         print(f"[STRUIX AI] Existing ai_daily_product_sales read warning: {exc}")
 
-    # 2. Aggregate live completed transactions from the last 29 days UTC (covers full 28d PHT window)
+    # 2. Aggregate live completed transactions + transaction_items from the last 29 days UTC (covers full 28d PHT window)
     live_totals: dict[tuple[str, str, str], float] = defaultdict(float)
-    live_names: dict[tuple[str, str, str], str] = {}
     since_utc_iso = (now_utc - timedelta(days=29)).isoformat()
+    tx_meta: dict[str, tuple[str, str]] = {}
 
     try:
         offset = 0
@@ -207,7 +206,7 @@ def _sync_daily_product_sales(
         while offset < 10000:
             batch = (
                 sb.table("transactions")
-                .select("branch_id, created_at, status, items")
+                .select("id, branch_id, created_at, status")
                 .in_("branch_id", branch_ids)
                 .gte("created_at", since_utc_iso)
                 .range(offset, offset + page_size - 1)
@@ -221,29 +220,42 @@ def _sync_daily_product_sales(
                 st = str(tx.get("status") or "").strip().lower()
                 if st in CANCELLED_STATUSES:
                     continue
+                tid = str(tx.get("id") or "").strip()
                 bid = str(tx.get("branch_id") or "").strip()
-                if not bid:
+                if not tid or not bid:
                     continue
                 sale_day = _parse_iso_to_pht_date(tx.get("created_at"))
                 if sale_day is None or sale_day < since_28d or sale_day > pht_today:
                     continue
-                sdate = sale_day.isoformat()
-                for item in _extract_tx_items(tx.get("items")):
-                    qty = _num(item.get("quantity", item.get("qty", 1)), 1.0)
-                    if qty <= 0:
-                        continue
-                    raw_name = str(item.get("name") or item.get("product_name") or "").strip()
-                    pid = str(item.get("product_id") or item.get("id") or "").strip()
-                    if not pid and raw_name:
-                        pid = prod_id_by_branch_name.get((bid, raw_name.lower()), "")
-                    if not pid:
-                        continue
-                    key = (bid, pid, sdate)
-                    live_totals[key] += qty
-                    live_names[key] = raw_name or prod_name_by_id.get(pid, "Menu Item")
+                tx_meta[tid] = (bid, sale_day.isoformat())
             if len(batch) < page_size:
                 break
             offset += page_size
+
+        tx_ids = list(tx_meta.keys())
+        for i in range(0, len(tx_ids), 250):
+            slice_ids = tx_ids[i:i + 250]
+            item_rows = (
+                sb.table("transaction_items")
+                .select("transaction_id, product_id, quantity")
+                .in_("transaction_id", slice_ids)
+                .execute()
+                .data
+                or []
+            )
+            for item in item_rows:
+                tid = str(item.get("transaction_id") or "").strip()
+                meta = tx_meta.get(tid)
+                if not meta:
+                    continue
+                bid, sdate = meta
+                pid = str(item.get("product_id") or "").strip()
+                if not pid:
+                    continue
+                qty = _num(item.get("quantity"), 1.0)
+                if qty <= 0:
+                    continue
+                live_totals[(bid, pid, sdate)] += qty
     except Exception as exc:
         print(f"[STRUIX AI] Live transactions read warning: {exc}")
 
@@ -254,7 +266,6 @@ def _sync_daily_product_sales(
         row = {
             "branch_id": bid,
             "product_id": pid,
-            "product_name": live_names.get(key) or prod_name_by_id.get(pid, "Menu Item"),
             "sale_date": sdate,
             "units_sold": round(qty, 2),
         }
@@ -503,7 +514,7 @@ def _call_gemini_with_fallback(prompt: str) -> tuple[dict | None, str | None, st
         return None, None, "GEMINI_API_KEY not configured"
 
     candidates: list[str] = []
-    for m in (GEMINI_MODEL, GEMINI_FALLBACK_MODEL, "gemini-2.5-flash", "gemini-2.5-flash-lite"):
+    for m in ("gemini-3.5-flash-lite", GEMINI_MODEL, GEMINI_FALLBACK_MODEL, "gemini-2.5-flash", "gemini-2.5-flash-lite"):
         if m and m not in candidates:
             candidates.append(m)
 
@@ -851,6 +862,7 @@ def _run_company_insights(sb, company_id: str) -> dict:
     analysis_row = {
         "company_id": company_id,
         "as_of_date": as_of_date,
+        "engine": "gemini" if source == "gemini" else "system",
         "source": source,
         "status": status,
         "headline": headline,
